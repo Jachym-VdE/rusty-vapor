@@ -108,7 +108,10 @@ async fn interactive_login(conn: &Connection, device: &str, use_qr: bool) -> Res
         if confirmations.contains(&Confirmation::DeviceConfirmation) {
             println!("You can also approve this login in the Steam mobile app instead.");
         }
-        let hint = match confirmations.iter().find(|c| matches!(c, Confirmation::EmailCode { .. })) {
+        let hint = match confirmations
+            .iter()
+            .find(|c| matches!(c, Confirmation::EmailCode { .. }))
+        {
             Some(Confirmation::EmailCode { email_domain }) if kind == CodeKind::Email => {
                 format!("Steam Guard code (sent to your @{email_domain} email): ")
             }

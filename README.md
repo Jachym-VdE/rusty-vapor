@@ -1,5 +1,9 @@
 # rusty-vapor
 
+[![CI](https://github.com/janzezno/rusty-vapor/actions/workflows/ci.yml/badge.svg)](https://github.com/janzezno/rusty-vapor/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![MSRV 1.90](https://img.shields.io/badge/rustc-1.90+-orange.svg)](Cargo.toml)
+
 A lightweight desktop client for the Steam network, written in Rust.
 
 The goal is the same features as the official client with far less CPU and memory:
@@ -30,9 +34,20 @@ Next: caching the library between starts, then installing games.
 | `steam-core` | Background client task (sign-in, reconnects), library loading, VDF parser |
 | `app` | The iced desktop app (binary `rusty-vapor`) |
 
-## Building and testing
+## Building and running
 
-Needs a recent stable Rust (edition 2024). No system `protoc` is required.
+Needs Rust 1.90 or newer. No system `protoc` or other native libraries are required.
+Linux, Windows and macOS are built and tested in CI.
+
+```sh
+git clone https://github.com/janzezno/rusty-vapor
+cd rusty-vapor
+cargo run -p app --release
+```
+
+The binary ends up at `target/release/rusty-vapor`. Set `RUST_LOG=debug` for verbose logs.
+
+## Testing
 
 ```sh
 cargo test --workspace                 # offline tests
@@ -40,6 +55,11 @@ cargo test --workspace -- --ignored    # also the live tests against Steam (no a
 cargo run -p steam-auth --example login          # interactive login
 cargo run -p steam-auth --example login -- --qr  # login by QR code
 ```
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md); for security
+problems, see [SECURITY.md](SECURITY.md).
 
 ## License
 

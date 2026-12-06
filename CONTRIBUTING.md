@@ -1,0 +1,83 @@
+# Contributing to rusty-vapor
+
+Thanks for your interest! Bug reports, fixes and features are all welcome.
+For anything bigger than a small fix, open an issue first so we can agree on
+the approach before you spend time on it.
+
+## Getting started
+
+You need a recent stable Rust (see `rust-version` in [`Cargo.toml`](Cargo.toml)).
+No system `protoc` or other native libraries are required.
+
+```sh
+cargo run -p app --release        # the desktop app
+cargo test --workspace            # offline tests
+```
+
+Set `RUST_LOG` to see more, e.g. `RUST_LOG=steam_net=debug,steam_auth=debug`.
+
+## Project layout
+
+| Crate | What it does |
+|---|---|
+| `steam-proto` | Message types generated from the vendored `.proto` files |
+| `steam-net` | Server discovery, packet framing, connection, request/response matching |
+| `steam-auth` | Login flow and token storage |
+| `steam-core` | Background client task (sign-in, reconnects), library loading, VDF parser |
+| `app` | The iced desktop app (binary `rusty-vapor`) |
+
+## Ground rules
+
+- **Efficiency is the point.** The project exists to use less CPU and memory
+  than the official client. Avoid busy loops and polling, unnecessary
+  allocations in hot paths, and heavy dependencies. No embedded web engine.
+- **The protocol code is our own.** Please don't add third-party Steam protocol
+  crates (`steam-vent` and similar). Reading them, SteamKit or
+  node-steam-user for reference is fine. The `.proto` schemas are vendored from
+  SteamDatabase/Protobufs; see
+  [`crates/steam-proto/proto/SOURCE.md`](crates/steam-proto/proto/SOURCE.md)
+  for how to update them.
+- **Never log secrets.** Passwords, refresh/access tokens, Steam Guard codes
+  and machine auth data must not appear in logs, errors or panics.
+- **Don't use "Steam" in product names.** Crate names that describe the
+  protocol (like `steam-net`) are fine; the app itself is rusty-vapor.
+
+## Before you open a pull request
+
+CI runs these, so running them locally saves a round trip:
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+### Live tests
+
+Tests that talk to real Steam servers are `#[ignore]`d so the normal test run
+works offline. They connect anonymously and need no account:
+
+```sh
+cargo test --workspace -- --ignored --nocapture
+```
+
+Run them if you touch networking, login or message handling. They also run
+weekly in CI to catch changes on Valve's side.
+
+### Testing with a real account
+
+`cargo run -p steam-auth --example login` walks through a full interactive
+login. Third-party clients go against the Steam Subscriber Agreement, so use an
+account you can afford to lose, and never commit or paste its credentials.
+
+## Changelog
+
+If users will notice your change, add a line under "Unreleased" in
+[`CHANGELOG.md`](CHANGELOG.md).
+
+## License
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license,
+shall be dual licensed as below, without any additional terms or conditions:
+[Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.

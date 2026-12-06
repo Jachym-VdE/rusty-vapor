@@ -7,8 +7,8 @@
 
 pub mod cm;
 mod connection;
-mod error;
 pub mod eresult;
+mod error;
 pub mod packet;
 pub mod steamid;
 

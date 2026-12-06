@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest something the client should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you'd like
+      description: The feature, and what you'd use it for.
+    validations:
+      required: true
+  - type: textarea
+    id: official
+    attributes:
+      label: How the official client does it
+      description: Optional. Useful when the feature mirrors something in the official client.

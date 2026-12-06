@@ -17,7 +17,10 @@ use crate::library::{self, OwnedApp};
 /// What the UI asks the client to do.
 #[derive(Debug, Clone)]
 pub enum Command {
-    LoginWithPassword { account: String, password: String },
+    LoginWithPassword {
+        account: String,
+        password: String,
+    },
     LoginWithQr,
     SubmitCode(String),
     /// Abandon the login in progress and show the login form again.
@@ -31,7 +34,9 @@ pub enum Update {
     /// Something is in progress; show the text.
     Busy(String),
     /// Show the login form, with an error from the last attempt if any.
-    NeedLogin { error: Option<String> },
+    NeedLogin {
+        error: Option<String>,
+    },
     /// Ask for a Steam Guard code.
     NeedCode {
         prompt: String,
@@ -43,7 +48,10 @@ pub enum Update {
     WaitingApproval(String),
     /// Show this URL as a QR code to scan with the mobile app.
     QrCode(String),
-    LoggedOn { account_name: String, steamid: u64 },
+    LoggedOn {
+        account_name: String,
+        steamid: u64,
+    },
     Library(Arc<Vec<OwnedApp>>),
     /// The connection dropped; the client reconnects on its own.
     Disconnected(String),
@@ -297,7 +305,10 @@ impl Client {
         };
 
         let saved = SavedLogin::from(&tokens);
-        if let Err(err) = tokio::task::spawn_blocking(move || store::save(&saved)).await.expect("keyring task") {
+        if let Err(err) = tokio::task::spawn_blocking(move || store::save(&saved))
+            .await
+            .expect("keyring task")
+        {
             // Still usable for this session; it just won't be remembered.
             tracing::warn!(%err, "could not save login to the keyring");
         }

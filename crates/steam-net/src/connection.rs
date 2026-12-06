@@ -16,8 +16,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use steam_proto::{
-    CMsgClientHeartBeat, CMsgClientHello, CMsgClientLogon, CMsgClientLogonResponse, CMsgMulti,
-    CMsgProtoBufHeader, EMsg,
+    CMsgClientHeartBeat, CMsgClientHello, CMsgClientLogon, CMsgClientLogonResponse, CMsgMulti, CMsgProtoBufHeader, EMsg,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -285,7 +284,11 @@ impl Connection {
             loop {
                 ticker.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
-                let packet = Packet::new(EMsg::ClientHeartBeat, inner.base_header(), &CMsgClientHeartBeat::default());
+                let packet = Packet::new(
+                    EMsg::ClientHeartBeat,
+                    inner.base_header(),
+                    &CMsgClientHeartBeat::default(),
+                );
                 if inner.send_packet(packet).is_err() {
                     break;
                 }
@@ -386,4 +389,3 @@ fn check_eresult(header: &CMsgProtoBufHeader) -> Result<()> {
         }),
     }
 }
-

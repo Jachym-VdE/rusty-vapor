@@ -19,9 +19,7 @@ const OVERSCAN: usize = 4;
 
 fn main() -> iced::Result {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,steam_core=info,steam_net=info".into()),
-        )
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,steam_core=info,steam_net=info".into()))
         .init();
 
     iced::application(App::new, App::update, App::view)
@@ -51,8 +49,14 @@ enum Message {
 
 enum Screen {
     Busy(String),
-    Login { error: Option<String> },
-    Code { prompt: String, mobile_approval: bool, error: Option<String> },
+    Login {
+        error: Option<String>,
+    },
+    Code {
+        prompt: String,
+        mobile_approval: bool,
+        error: Option<String>,
+    },
     Waiting(String),
     Qr(Option<qr_code::Data>),
     Library,
@@ -170,8 +174,16 @@ impl App {
                 self.signed_in_as = None;
                 self.screen = Screen::Login { error };
             }
-            Update::NeedCode { prompt, mobile_approval, error } => {
-                self.screen = Screen::Code { prompt, mobile_approval, error };
+            Update::NeedCode {
+                prompt,
+                mobile_approval,
+                error,
+            } => {
+                self.screen = Screen::Code {
+                    prompt,
+                    mobile_approval,
+                    error,
+                };
             }
             Update::WaitingApproval(text) => self.screen = Screen::Waiting(text),
             Update::QrCode(url) => self.screen = Screen::Qr(qr_code::Data::new(url).ok()),
@@ -214,9 +226,11 @@ impl App {
         let body = match &self.screen {
             Screen::Busy(status) => center(text(status).size(18)).into(),
             Screen::Login { error } => self.login_view(error.as_deref()),
-            Screen::Code { prompt, mobile_approval, error } => {
-                self.code_view(prompt, *mobile_approval, error.as_deref())
-            }
+            Screen::Code {
+                prompt,
+                mobile_approval,
+                error,
+            } => self.code_view(prompt, *mobile_approval, error.as_deref()),
             Screen::Waiting(status) => card(column![
                 text(status).size(18),
                 button("Cancel").style(button::secondary).on_press(Message::CancelLogin),
@@ -229,7 +243,9 @@ impl App {
                 card(column![
                     text("Scan with the Steam mobile app").size(20),
                     code,
-                    button("Use password instead").style(button::secondary).on_press(Message::CancelLogin),
+                    button("Use password instead")
+                        .style(button::secondary)
+                        .on_press(Message::CancelLogin),
                 ])
             }
             Screen::Library => self.library_view(),
@@ -237,7 +253,10 @@ impl App {
 
         match &self.banner {
             Some(banner) => column![
-                container(text(banner).size(14)).padding(8).width(Fill).style(container::danger),
+                container(text(banner).size(14))
+                    .padding(8)
+                    .width(Fill)
+                    .style(container::danger),
                 body,
             ]
             .into(),
@@ -310,7 +329,9 @@ impl App {
 
         let what = if self.show_all { "items" } else { "games" };
         let tools = row![
-            text_input("Search", &self.filter).on_input(Message::FilterChanged).padding(8),
+            text_input("Search", &self.filter)
+                .on_input(Message::FilterChanged)
+                .padding(8),
             checkbox(self.show_all)
                 .label("Show tools, apps and DLC")
                 .on_toggle(Message::ShowAllChanged),
@@ -337,7 +358,9 @@ impl App {
     /// scrollbar still matches the full list.
     fn virtual_list<'a>(&'a self, apps: &'a [OwnedApp]) -> Element<'a, Message> {
         let total = self.visible.len();
-        let first = ((self.scroll_y / ROW_HEIGHT) as usize).saturating_sub(OVERSCAN).min(total);
+        let first = ((self.scroll_y / ROW_HEIGHT) as usize)
+            .saturating_sub(OVERSCAN)
+            .min(total);
         let shown = (self.viewport_height / ROW_HEIGHT).ceil() as usize + 2 * OVERSCAN;
         let end = (first + shown).min(total);
 

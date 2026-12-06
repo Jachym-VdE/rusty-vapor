@@ -1,0 +1,24 @@
+# Runs the #[ignore]d tests that talk to real Steam servers (anonymously, no
+# account). They catch protocol changes on Valve's side, so they run on a
+# schedule rather than on every push.
+name: Live tests
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked -- --ignored

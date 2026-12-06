@@ -14,20 +14,14 @@ pub const INSTANCE_DESKTOP: u64 = 1;
 
 impl SteamId {
     pub const fn new(universe: u64, account_type: u64, instance: u64, account_id: u32) -> Self {
-        SteamId(
-            (universe << 56)
-                | ((account_type & 0xF) << 52)
-                | ((instance & 0xF_FFFF) << 32)
-                | account_id as u64,
-        )
+        SteamId((universe << 56) | ((account_type & 0xF) << 52) | ((instance & 0xF_FFFF) << 32) | account_id as u64)
     }
 
     /// The SteamID an anonymous logon must carry in its header.
     pub const ANONYMOUS: SteamId = SteamId::new(UNIVERSE_PUBLIC, ACCOUNT_TYPE_ANON_USER, 0, 0);
 
     /// The SteamID a user logon carries before Steam assigns the account id.
-    pub const INDIVIDUAL_UNKNOWN: SteamId =
-        SteamId::new(UNIVERSE_PUBLIC, ACCOUNT_TYPE_INDIVIDUAL, INSTANCE_DESKTOP, 0);
+    pub const INDIVIDUAL_UNKNOWN: SteamId = SteamId::new(UNIVERSE_PUBLIC, ACCOUNT_TYPE_INDIVIDUAL, INSTANCE_DESKTOP, 0);
 
     pub const fn account_id(self) -> u32 {
         self.0 as u32

@@ -63,9 +63,7 @@ impl Packet {
         let mut out = Vec::with_capacity(8 + header_len + self.body.len());
         out.extend_from_slice(&(self.emsg.raw() | PROTO_MASK).to_le_bytes());
         out.extend_from_slice(&(header_len as u32).to_le_bytes());
-        self.header
-            .encode(&mut out)
-            .expect("Vec<u8> grows as needed");
+        self.header.encode(&mut out).expect("Vec<u8> grows as needed");
         out.extend_from_slice(&self.body);
         out
     }
@@ -199,7 +197,11 @@ mod tests {
 
     #[test]
     fn unset_job_ids_read_as_none_value() {
-        let packet = Packet::new(EMsg::ClientHeartBeat, Default::default(), &CMsgClientHeartBeat::default());
+        let packet = Packet::new(
+            EMsg::ClientHeartBeat,
+            Default::default(),
+            &CMsgClientHeartBeat::default(),
+        );
         let decoded = Packet::decode(packet.encode().into()).unwrap();
         assert_eq!(decoded.header.jobid_target(), u64::MAX);
     }
@@ -257,7 +259,13 @@ mod tests {
     fn sample() -> Vec<Packet> {
         vec![
             Packet::new(EMsg::ClientHeartBeat, header(1), &CMsgClientHeartBeat::default()),
-            Packet::new(EMsg::ClientHello, header(2), &CMsgClientHello { protocol_version: Some(1) }),
+            Packet::new(
+                EMsg::ClientHello,
+                header(2),
+                &CMsgClientHello {
+                    protocol_version: Some(1),
+                },
+            ),
         ]
     }
 

@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use steam_net::{Connection, Event, PROTOCOL_VERSION, SteamId, cm};
 use steam_proto::{
-    CAuthenticationGetPasswordRsaPublicKeyRequest, CAuthenticationGetPasswordRsaPublicKeyResponse,
-    CMsgClientLogon,
+    CAuthenticationGetPasswordRsaPublicKeyRequest, CAuthenticationGetPasswordRsaPublicKeyResponse, CMsgClientLogon,
 };
 
 fn init_logs() {
@@ -41,7 +40,11 @@ async fn anonymous_logon_stays_connected() {
     };
     let response = conn.logon(SteamId::ANONYMOUS, &logon).await.expect("anonymous logon");
     assert_eq!(response.eresult(), 1);
-    assert_ne!(conn.steamid().0, SteamId::ANONYMOUS.0, "Steam should assign an account id");
+    assert_ne!(
+        conn.steamid().0,
+        SteamId::ANONYMOUS.0,
+        "Steam should assign an account id"
+    );
 
     // Stay on long enough for at least two heartbeats. The CM drops clients
     // that stop sending them.

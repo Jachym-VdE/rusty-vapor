@@ -26,7 +26,10 @@ pub enum VdfError {
 impl Vdf {
     /// Child `key` of a map. Keys are case-insensitive, as in Steam.
     pub fn get(&self, key: &str) -> Option<&Vdf> {
-        self.entries().iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
+        self.entries()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
     }
 
     /// Nested lookup, e.g. `path(&["common", "name"])`.
@@ -63,7 +66,10 @@ impl Vdf {
 
 /// Parses text KeyValues and returns the root key and its value.
 pub fn parse_text(input: &str) -> Result<(String, Vdf), VdfError> {
-    let mut lexer = Lexer { src: input.as_bytes(), pos: 0 };
+    let mut lexer = Lexer {
+        src: input.as_bytes(),
+        pos: 0,
+    };
     let mut entries = lexer.map_body(false)?;
     if entries.is_empty() {
         return Err(VdfError::Eof);
@@ -105,7 +111,9 @@ impl Lexer<'_> {
     fn next(&mut self) -> Result<Option<Token>, VdfError> {
         loop {
             self.skip_space_and_comments();
-            let Some(&c) = self.src.get(self.pos) else { return Ok(None) };
+            let Some(&c) = self.src.get(self.pos) else {
+                return Ok(None);
+            };
             match c {
                 b'{' => {
                     self.pos += 1;
@@ -213,7 +221,9 @@ impl Binary<'_> {
         let mut entries = Vec::new();
         loop {
             // A document may end without a final END byte.
-            let Some(kind) = self.src.get(self.pos).copied() else { return Ok(entries) };
+            let Some(kind) = self.src.get(self.pos).copied() else {
+                return Ok(entries);
+            };
             self.pos += 1;
             if kind == BIN_END || kind == BIN_END_ALT {
                 return Ok(entries);
@@ -256,7 +266,10 @@ mod tests {
         let (key, root) = parse_text(input).unwrap();
         assert_eq!(key, "appinfo");
         assert_eq!(root.get("APPID").and_then(Vdf::as_i64), Some(440));
-        assert_eq!(root.path(&["common", "name"]).and_then(Vdf::as_str), Some("Some \"Quoted\" Game"));
+        assert_eq!(
+            root.path(&["common", "name"]).and_then(Vdf::as_str),
+            Some("Some \"Quoted\" Game")
+        );
         assert_eq!(root.path(&["common", "type"]).and_then(Vdf::as_str), Some("Game"));
         assert_eq!(root.get("bare").and_then(Vdf::as_str), Some("value"));
     }
@@ -301,7 +314,13 @@ mod tests {
         let (key, root) = parse_binary(&b).unwrap();
         assert_eq!(key, "123");
         assert_eq!(root.get("packageid").and_then(Vdf::as_i64), Some(123));
-        let apps: Vec<_> = root.get("appids").unwrap().entries().iter().filter_map(|(_, v)| v.as_i64()).collect();
+        let apps: Vec<_> = root
+            .get("appids")
+            .unwrap()
+            .entries()
+            .iter()
+            .filter_map(|(_, v)| v.as_i64())
+            .collect();
         assert_eq!(apps, [10, 20]);
         assert_eq!(root.get("name").and_then(Vdf::as_str), Some("x"));
         assert_eq!(root.get("big").and_then(Vdf::as_i64), Some(1 << 40));

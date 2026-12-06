@@ -145,7 +145,11 @@ impl AuthSession {
             request_id: response.request_id().to_vec(),
             steamid: Some(SteamId(response.steamid())),
             interval: interval(response.interval()),
-            confirmations: response.allowed_confirmations.iter().map(Confirmation::from_proto).collect(),
+            confirmations: response
+                .allowed_confirmations
+                .iter()
+                .map(Confirmation::from_proto)
+                .collect(),
             qr_url: None,
         })
     }
@@ -170,7 +174,11 @@ impl AuthSession {
             request_id: response.request_id().to_vec(),
             steamid: None,
             interval: interval(response.interval()),
-            confirmations: response.allowed_confirmations.iter().map(Confirmation::from_proto).collect(),
+            confirmations: response
+                .allowed_confirmations
+                .iter()
+                .map(Confirmation::from_proto)
+                .collect(),
             qr_url: Some(response.challenge_url().to_owned()),
         })
     }
@@ -284,7 +292,12 @@ mod tests {
         };
         email.set_confirmation_type(EAuthSessionGuardType::KEAuthSessionGuardTypeEmailCode);
         let c = Confirmation::from_proto(&email);
-        assert_eq!(c, Confirmation::EmailCode { email_domain: "example.com".into() });
+        assert_eq!(
+            c,
+            Confirmation::EmailCode {
+                email_domain: "example.com".into()
+            }
+        );
         assert!(c.accepts(CodeKind::Email));
         assert!(!c.accepts(CodeKind::Device));
     }

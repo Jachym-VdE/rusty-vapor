@@ -146,7 +146,13 @@ fn apps_in_package(buffer: &[u8]) -> Vec<u32> {
     match vdf::parse_binary(kv) {
         Ok((_, root)) => root
             .get("appids")
-            .map(|ids| ids.entries().iter().filter_map(|(_, v)| v.as_i64()).map(|id| id as u32).collect())
+            .map(|ids| {
+                ids.entries()
+                    .iter()
+                    .filter_map(|(_, v)| v.as_i64())
+                    .map(|id| id as u32)
+                    .collect()
+            })
             .unwrap_or_default(),
         Err(err) => {
             tracing::warn!(%err, "bad package info");
@@ -186,7 +192,14 @@ mod tests {
     fn app_info_text() {
         let buf = b"\"appinfo\"\n{\n\"appid\" \"10\"\n\"common\"\n{\n\"name\" \"Example\"\n\"type\" \"game\"\n}\n}\n\0";
         let app = parse_app(10, buf).unwrap();
-        assert_eq!(app, OwnedApp { appid: 10, name: "Example".into(), kind: AppKind::Game });
+        assert_eq!(
+            app,
+            OwnedApp {
+                appid: 10,
+                name: "Example".into(),
+                kind: AppKind::Game
+            }
+        );
         assert_eq!(parse_app(10, b""), None);
     }
 

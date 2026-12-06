@@ -12,7 +12,10 @@ const ANON_DEDICATED_SERVER_PACKAGE: u32 = 17906;
 #[tokio::test]
 #[ignore = "talks to the live Steam network"]
 async fn anonymous_library_loads() {
-    let _ = tracing_subscriber::fmt().with_env_filter("steam_core=debug,steam_net=info").with_test_writer().try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("steam_core=debug,steam_net=info")
+        .with_test_writer()
+        .try_init();
     let server = cm::fetch_servers(&cm::HttpClient::new(), 0).await.unwrap().remove(0);
     let (conn, mut events) = Connection::connect(&server).await.unwrap();
     conn.logon(
