@@ -1,0 +1,418 @@
+//! The background client task.
+//!
+//! It owns the connection and walks through: saved login → (or) interactive
+//! login → online. The UI only sends [`Command`]s and renders [`Update`]s.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use steam_auth::store::{self, SavedLogin};
+use steam_auth::{AuthSession, CodeKind, Confirmation, Tokens};
+use steam_net::{Connection, Event, cm};
+use steam_proto::{CMsgClientLicenseList, EMsg};
+use tokio::sync::mpsc;
+
+use crate::library::{self, OwnedApp};
+
+/// What the UI asks the client to do.
+#[derive(Debug, Clone)]
+pub enum Command {
+    LoginWithPassword { account: String, password: String },
+    LoginWithQr,
+    SubmitCode(String),
+    /// Abandon the login in progress and show the login form again.
+    CancelLogin,
+    Logout,
+}
+
+/// What the client tells the UI.
+#[derive(Debug, Clone)]
+pub enum Update {
+    /// Something is in progress; show the text.
+    Busy(String),
+    /// Show the login form, with an error from the last attempt if any.
+    NeedLogin { error: Option<String> },
+    /// Ask for a Steam Guard code.
+    NeedCode {
+        prompt: String,
+        /// The mobile app can approve this login instead of typing a code.
+        mobile_approval: bool,
+        error: Option<String>,
+    },
+    /// Waiting for the user to approve elsewhere (mobile app or email link).
+    WaitingApproval(String),
+    /// Show this URL as a QR code to scan with the mobile app.
+    QrCode(String),
+    LoggedOn { account_name: String, steamid: u64 },
+    Library(Arc<Vec<OwnedApp>>),
+    /// The connection dropped; the client reconnects on its own.
+    Disconnected(String),
+}
+
+/// Cloneable handle the UI uses to send commands.
+#[derive(Debug, Clone)]
+pub struct CommandSender(mpsc::UnboundedSender<Command>);
+
+impl CommandSender {
+    pub fn send(&self, command: Command) {
+        let _ = self.0.send(command);
+    }
+}
+
+/// Starts the client on the current tokio runtime.
+pub fn spawn() -> (CommandSender, mpsc::UnboundedReceiver<Update>) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (update_tx, update_rx) = mpsc::unbounded_channel();
+    let client = Client {
+        commands: cmd_rx,
+        updates: update_tx,
+        device: device_name(),
+    };
+    tokio::spawn(client.run());
+    (CommandSender(cmd_tx), update_rx)
+}
+
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
+struct Client {
+    commands: mpsc::UnboundedReceiver<Command>,
+    updates: mpsc::UnboundedSender<Update>,
+    device: String,
+}
+
+/// A logged-on connection.
+struct Online {
+    conn: Connection,
+    events: mpsc::UnboundedReceiver<Event>,
+    account_name: String,
+}
+
+enum Ended {
+    Logout,
+    Disconnected,
+    /// The UI went away.
+    Quit,
+}
+
+/// Why the client could not get online.
+enum Offline {
+    /// The UI went away.
+    Quit,
+    /// No saved login, or it is no longer valid: ask the user.
+    NeedLogin(Option<String>),
+}
+
+impl Client {
+    fn tell(&self, update: Update) {
+        let _ = self.updates.send(update);
+    }
+
+    async fn run(mut self) {
+        loop {
+            let online = match self.sign_in_saved().await {
+                Ok(online) => online,
+                Err(Offline::Quit) => return,
+                Err(Offline::NeedLogin(error)) => match self.sign_in_interactive(error).await {
+                    Some(online) => online,
+                    None => return,
+                },
+            };
+            match self.stay_online(online).await {
+                Ended::Quit => return,
+                Ended::Logout => {
+                    if let Err(err) = tokio::task::spawn_blocking(store::clear).await.expect("keyring task") {
+                        tracing::warn!(%err, "could not clear saved login");
+                    }
+                }
+                Ended::Disconnected => {
+                    self.tell(Update::Disconnected("Connection lost. Reconnecting…".into()));
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                }
+            }
+        }
+    }
+
+    /// Logs on with the token in the keyring, retrying while the network is down.
+    async fn sign_in_saved(&mut self) -> Result<Online, Offline> {
+        let saved = match tokio::task::spawn_blocking(store::load).await.expect("keyring task") {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return Err(Offline::NeedLogin(None)),
+            Err(err) => {
+                tracing::warn!(%err, "could not read the keyring");
+                return Err(Offline::NeedLogin(Some(format!("Could not read the keyring: {err}"))));
+            }
+        };
+
+        loop {
+            self.tell(Update::Busy(format!("Signing in as {}…", saved.account_name)));
+            let attempt = async {
+                let (conn, events) = connect().await?;
+                steam_auth::logon(&conn, &saved.account_name, &saved.refresh_token, &self.device).await?;
+                Ok::<_, steam_auth::Error>((conn, events))
+            }
+            .await;
+            match attempt {
+                Ok((conn, events)) => {
+                    return Ok(Online {
+                        conn,
+                        events,
+                        account_name: saved.account_name,
+                    });
+                }
+                Err(err) if is_transient(&err) => {
+                    tracing::warn!(%err, "sign-in failed, retrying");
+                    self.tell(Update::Disconnected(format!("Can't reach Steam ({err}). Retrying…")));
+                    // Retry after a delay, but let the user log out meanwhile.
+                    tokio::select! {
+                        _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+                        cmd = self.commands.recv() => match cmd {
+                            None => return Err(Offline::Quit),
+                            Some(Command::Logout) => {
+                                let _ = tokio::task::spawn_blocking(store::clear).await;
+                                return Err(Offline::NeedLogin(None));
+                            }
+                            Some(_) => {}
+                        },
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "saved login rejected");
+                    let _ = tokio::task::spawn_blocking(store::clear).await;
+                    return Err(Offline::NeedLogin(Some(
+                        "Your saved sign-in is no longer valid. Sign in again.".into(),
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Shows the login form until a login succeeds. `None` if the UI went away.
+    async fn sign_in_interactive(&mut self, mut error: Option<String>) -> Option<Online> {
+        loop {
+            self.tell(Update::NeedLogin { error: error.take() });
+            let command = self.commands.recv().await?;
+            let result = match command {
+                Command::LoginWithPassword { account, password } => self.password_login(&account, &password).await,
+                Command::LoginWithQr => self.qr_login().await,
+                _ => continue,
+            };
+            match result {
+                Ok(Some(online)) => return Some(online),
+                Ok(None) => {} // cancelled
+                Err(Some(message)) => error = Some(message),
+                Err(None) => return None,
+            }
+        }
+    }
+
+    /// `Ok(None)`: cancelled. `Err(Some(msg))`: failed. `Err(None)`: UI went away.
+    async fn password_login(&mut self, account: &str, password: &str) -> Result<Option<Online>, Option<String>> {
+        self.tell(Update::Busy("Signing in…".into()));
+        let (conn, events) = connect().await.map_err(|e| Some(describe(&e)))?;
+        let session = AuthSession::with_credentials(&conn, account, password, &self.device, None)
+            .await
+            .map_err(|e| Some(describe(&e)))?;
+        self.finish_login(conn, events, session, false).await
+    }
+
+    async fn qr_login(&mut self) -> Result<Option<Online>, Option<String>> {
+        self.tell(Update::Busy("Preparing QR code…".into()));
+        let (conn, events) = connect().await.map_err(|e| Some(describe(&e)))?;
+        let session = AuthSession::with_qr(&conn, &self.device)
+            .await
+            .map_err(|e| Some(describe(&e)))?;
+        self.finish_login(conn, events, session, true).await
+    }
+
+    /// Handles Steam Guard and polling, then saves the token and logs on.
+    async fn finish_login(
+        &mut self,
+        conn: Connection,
+        events: mpsc::UnboundedReceiver<Event>,
+        mut session: AuthSession,
+        qr: bool,
+    ) -> Result<Option<Online>, Option<String>> {
+        let confirmations = session.confirmations().to_vec();
+        let mobile_approval = confirmations.contains(&Confirmation::DeviceConfirmation);
+        let code = confirmations.iter().find_map(|c| match c {
+            Confirmation::DeviceCode => Some((CodeKind::Device, "Enter the code from the Steam mobile app".to_owned())),
+            Confirmation::EmailCode { email_domain } => Some((
+                CodeKind::Email,
+                format!("Enter the code Steam sent to your @{email_domain} email"),
+            )),
+            _ => None,
+        });
+
+        let first_qr = session.qr_url().unwrap_or_default().to_owned();
+        let ask_for_code = |error: Option<String>| match &code {
+            Some((_, prompt)) => Update::NeedCode {
+                prompt: prompt.clone(),
+                mobile_approval,
+                error,
+            },
+            None if qr => Update::QrCode(first_qr.clone()),
+            None if mobile_approval => Update::WaitingApproval("Approve the sign-in in the Steam mobile app.".into()),
+            None if confirmations.contains(&Confirmation::EmailConfirmation) => {
+                Update::WaitingApproval("Click the confirmation link Steam emailed you.".into())
+            }
+            None => Update::Busy("Signing in…".into()),
+        };
+        self.tell(ask_for_code(None));
+
+        let mut qr_url = session.qr_url().map(str::to_owned);
+        let tokens: Tokens = loop {
+            tokio::select! {
+                _ = tokio::time::sleep(session.poll_interval()) => {
+                    match session.poll().await {
+                        Ok(Some(tokens)) => break tokens,
+                        Ok(None) => {
+                            if qr && session.qr_url().map(str::to_owned) != qr_url {
+                                qr_url = session.qr_url().map(str::to_owned);
+                                self.tell(Update::QrCode(qr_url.clone().unwrap_or_default()));
+                            }
+                        }
+                        Err(err) => return Err(Some(describe(&err))),
+                    }
+                }
+                cmd = self.commands.recv() => match cmd {
+                    None => return Err(None),
+                    Some(Command::CancelLogin) => {
+                        conn.disconnect();
+                        return Ok(None);
+                    }
+                    Some(Command::SubmitCode(text)) => {
+                        if let Some((kind, _)) = code {
+                            self.tell(Update::Busy("Checking code…".into()));
+                            let update = match session.submit_code(&text, kind).await {
+                                // Tokens arrive on the next poll.
+                                Ok(()) => Update::Busy("Signing in…".into()),
+                                Err(err) => ask_for_code(Some(describe(&err))),
+                            };
+                            self.tell(update);
+                        }
+                    }
+                    Some(_) => {}
+                },
+            }
+        };
+
+        let saved = SavedLogin::from(&tokens);
+        if let Err(err) = tokio::task::spawn_blocking(move || store::save(&saved)).await.expect("keyring task") {
+            // Still usable for this session; it just won't be remembered.
+            tracing::warn!(%err, "could not save login to the keyring");
+        }
+        steam_auth::logon(&conn, &tokens.account_name, &tokens.refresh_token, &self.device)
+            .await
+            .map_err(|e| Some(describe(&e)))?;
+        Ok(Some(Online {
+            conn,
+            events,
+            account_name: tokens.account_name,
+        }))
+    }
+
+    async fn stay_online(&mut self, mut online: Online) -> Ended {
+        self.tell(Update::LoggedOn {
+            account_name: online.account_name.clone(),
+            steamid: online.conn.steamid().0,
+        });
+        self.tell(Update::Busy("Loading your library…".into()));
+
+        loop {
+            tokio::select! {
+                event = online.events.recv() => match event {
+                    Some(Event::Packet(packet)) if packet.emsg == EMsg::ClientLicenseList => {
+                        // Steam sends this after logon and again when licenses change.
+                        let licenses = match packet.decode_body::<CMsgClientLicenseList>() {
+                            Ok(list) => list.licenses,
+                            Err(err) => {
+                                tracing::warn!(%err, "bad license list");
+                                continue;
+                            }
+                        };
+                        match library::load(&online.conn, &licenses).await {
+                            Ok(apps) => self.tell(Update::Library(Arc::new(apps))),
+                            Err(err) => tracing::warn!(%err, "could not load library"),
+                        }
+                    }
+                    Some(Event::Packet(packet)) if packet.emsg == EMsg::ClientLoggedOff => {
+                        tracing::info!("Steam logged this session off");
+                        online.conn.disconnect();
+                        return Ended::Disconnected;
+                    }
+                    Some(Event::Packet(_)) => {}
+                    Some(Event::Disconnected) | None => return Ended::Disconnected,
+                },
+                cmd = self.commands.recv() => match cmd {
+                    None => {
+                        online.conn.disconnect();
+                        return Ended::Quit;
+                    }
+                    Some(Command::Logout) => {
+                        online.conn.disconnect();
+                        return Ended::Logout;
+                    }
+                    Some(_) => {}
+                },
+            }
+        }
+    }
+}
+
+async fn connect() -> Result<(Connection, mpsc::UnboundedReceiver<Event>), steam_auth::Error> {
+    let http = cm::HttpClient::new();
+    let servers = cm::fetch_servers(&http, 0).await?;
+    let mut last_err = steam_net::Error::NoServers;
+    for server in servers.iter().take(3) {
+        match Connection::connect(server).await {
+            Ok(pair) => return Ok(pair),
+            Err(err) => {
+                tracing::warn!(endpoint = %server.endpoint, %err, "CM connect failed");
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err.into())
+}
+
+/// Network trouble worth retrying, as opposed to Steam rejecting the login.
+fn is_transient(err: &steam_auth::Error) -> bool {
+    match err {
+        steam_auth::Error::Net(steam_net::Error::EResult { eresult, .. }) => {
+            // Busy, ServiceUnavailable, TryAnotherCM, RateLimitExceeded
+            matches!(eresult, 10 | 20 | 48 | 84)
+        }
+        steam_auth::Error::Net(_) => true,
+        _ => false,
+    }
+}
+
+/// Turns an error into a sentence for the login screen.
+fn describe(err: &steam_auth::Error) -> String {
+    if let steam_auth::Error::Net(steam_net::Error::EResult { eresult, .. }) = err {
+        let text = match eresult {
+            5 => "Wrong account name or password.",
+            65 | 88 => "That Steam Guard code is wrong. Try again.",
+            84 | 87 => "Too many attempts. Wait a while, then try again.",
+            9 | 27 => "The sign-in request expired. Start again.",
+            _ => "",
+        };
+        if !text.is_empty() {
+            return text.to_owned();
+        }
+    }
+    if let steam_auth::Error::Net(net) = err
+        && !matches!(net, steam_net::Error::EResult { .. })
+    {
+        return format!("Can't reach Steam: {net}");
+    }
+    err.to_string()
+}
+
+fn device_name() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "rusty-vapor".into())
+}

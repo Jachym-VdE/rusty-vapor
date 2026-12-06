@@ -1,3 +1,404 @@
-fn main() {
-    println!("Hello, world!");
+//! rusty-vapor: the desktop app.
+//!
+//! All network work happens in the `steam-core` client task. This file only
+//! keeps screen state, renders it, and turns button presses into commands.
+
+use std::sync::Arc;
+
+use iced::futures::SinkExt;
+use iced::widget::{
+    Id, button, center, checkbox, column, container, operation, qr_code, row, scrollable, space, text, text_input,
+};
+use iced::{Element, Fill, Subscription, Task, Theme};
+use steam_core::{AppKind, Command, CommandSender, OwnedApp, Update};
+
+/// Fixed height of a library row, so only visible rows need to be built.
+const ROW_HEIGHT: f32 = 34.0;
+/// Extra rows built above and below the viewport.
+const OVERSCAN: usize = 4;
+
+fn main() -> iced::Result {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,steam_core=info,steam_net=info".into()),
+        )
+        .init();
+
+    iced::application(App::new, App::update, App::view)
+        .title("rusty-vapor")
+        .subscription(App::subscription)
+        .theme(Theme::Dark)
+        .window_size((960.0, 680.0))
+        .run()
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    ClientReady(CommandSender),
+    Client(Update),
+    AccountChanged(String),
+    PasswordChanged(String),
+    CodeChanged(String),
+    SubmitLogin,
+    UseQr,
+    SubmitCode,
+    CancelLogin,
+    Logout,
+    FilterChanged(String),
+    ShowAllChanged(bool),
+    Scrolled(scrollable::Viewport),
+}
+
+enum Screen {
+    Busy(String),
+    Login { error: Option<String> },
+    Code { prompt: String, mobile_approval: bool, error: Option<String> },
+    Waiting(String),
+    Qr(Option<qr_code::Data>),
+    Library,
+}
+
+struct App {
+    client: Option<CommandSender>,
+    screen: Screen,
+    /// Shown above the current screen when the connection is in trouble.
+    banner: Option<String>,
+
+    account: String,
+    password: String,
+    code: String,
+
+    signed_in_as: Option<String>,
+    library: Option<Arc<Vec<OwnedApp>>>,
+    filter: String,
+    show_all: bool,
+    /// Indices into `library` that pass the filter, in display order.
+    visible: Vec<usize>,
+    scroll_y: f32,
+    viewport_height: f32,
+}
+
+impl App {
+    fn new() -> Self {
+        App {
+            client: None,
+            screen: Screen::Busy("Starting…".into()),
+            banner: None,
+            account: String::new(),
+            password: String::new(),
+            code: String::new(),
+            signed_in_as: None,
+            library: None,
+            filter: String::new(),
+            show_all: false,
+            visible: Vec::new(),
+            scroll_y: 0.0,
+            viewport_height: 600.0,
+        }
+    }
+
+    fn library_id() -> Id {
+        Id::new("library")
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(client) = &self.client {
+            client.send(command);
+        }
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ClientReady(client) => self.client = Some(client),
+            Message::Client(update) => return self.on_client(update),
+            Message::AccountChanged(v) => self.account = v,
+            Message::PasswordChanged(v) => self.password = v,
+            Message::CodeChanged(v) => self.code = v,
+            Message::SubmitLogin => {
+                if !self.account.trim().is_empty() && !self.password.is_empty() {
+                    let command = Command::LoginWithPassword {
+                        account: self.account.trim().to_owned(),
+                        // Taken out of the state so the password is not kept around.
+                        password: std::mem::take(&mut self.password),
+                    };
+                    self.send(command);
+                }
+            }
+            Message::UseQr => self.send(Command::LoginWithQr),
+            Message::SubmitCode => {
+                if !self.code.trim().is_empty() {
+                    let command = Command::SubmitCode(std::mem::take(&mut self.code));
+                    self.send(command);
+                }
+            }
+            Message::CancelLogin => self.send(Command::CancelLogin),
+            Message::Logout => {
+                self.send(Command::Logout);
+                self.library = None;
+                self.signed_in_as = None;
+                self.screen = Screen::Busy("Signing out…".into());
+            }
+            Message::FilterChanged(filter) => {
+                self.filter = filter;
+                return self.refilter();
+            }
+            Message::ShowAllChanged(show_all) => {
+                self.show_all = show_all;
+                return self.refilter();
+            }
+            Message::Scrolled(viewport) => {
+                self.scroll_y = viewport.absolute_offset().y;
+                self.viewport_height = viewport.bounds().height;
+            }
+        }
+        Task::none()
+    }
+
+    fn on_client(&mut self, update: Update) -> Task<Message> {
+        if !matches!(update, Update::Disconnected(_)) {
+            self.banner = None;
+        }
+        match update {
+            Update::Busy(status) => {
+                // Keep the library visible while it refreshes in the background.
+                if !matches!(self.screen, Screen::Library) {
+                    self.screen = Screen::Busy(status);
+                }
+            }
+            Update::NeedLogin { error } => {
+                self.library = None;
+                self.signed_in_as = None;
+                self.screen = Screen::Login { error };
+            }
+            Update::NeedCode { prompt, mobile_approval, error } => {
+                self.screen = Screen::Code { prompt, mobile_approval, error };
+            }
+            Update::WaitingApproval(text) => self.screen = Screen::Waiting(text),
+            Update::QrCode(url) => self.screen = Screen::Qr(qr_code::Data::new(url).ok()),
+            Update::LoggedOn { account_name, .. } => {
+                self.signed_in_as = Some(account_name);
+                self.screen = Screen::Busy("Loading your library…".into());
+            }
+            Update::Library(apps) => {
+                self.library = Some(apps);
+                self.screen = Screen::Library;
+                return self.refilter();
+            }
+            Update::Disconnected(text) => self.banner = Some(text),
+        }
+        Task::none()
+    }
+
+    /// Recomputes which rows are shown and jumps back to the top.
+    fn refilter(&mut self) -> Task<Message> {
+        let needle = self.filter.trim().to_lowercase();
+        self.visible = match &self.library {
+            Some(apps) => apps
+                .iter()
+                .enumerate()
+                .filter(|(_, app)| self.show_all || app.kind == AppKind::Game)
+                .filter(|(_, app)| needle.is_empty() || app.name.to_lowercase().contains(&needle))
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+        self.scroll_y = 0.0;
+        operation::snap_to(Self::library_id(), scrollable::RelativeOffset::START)
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::run(client_worker)
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let body = match &self.screen {
+            Screen::Busy(status) => center(text(status).size(18)).into(),
+            Screen::Login { error } => self.login_view(error.as_deref()),
+            Screen::Code { prompt, mobile_approval, error } => {
+                self.code_view(prompt, *mobile_approval, error.as_deref())
+            }
+            Screen::Waiting(status) => card(column![
+                text(status).size(18),
+                button("Cancel").style(button::secondary).on_press(Message::CancelLogin),
+            ]),
+            Screen::Qr(data) => {
+                let code: Element<'_, Message> = match data {
+                    Some(data) => qr_code(data).cell_size(6).into(),
+                    None => text("Could not draw the QR code.").into(),
+                };
+                card(column![
+                    text("Scan with the Steam mobile app").size(20),
+                    code,
+                    button("Use password instead").style(button::secondary).on_press(Message::CancelLogin),
+                ])
+            }
+            Screen::Library => self.library_view(),
+        };
+
+        match &self.banner {
+            Some(banner) => column![
+                container(text(banner).size(14)).padding(8).width(Fill).style(container::danger),
+                body,
+            ]
+            .into(),
+            None => body,
+        }
+    }
+
+    fn login_view<'a>(&'a self, error: Option<&'a str>) -> Element<'a, Message> {
+        let can_submit = !self.account.trim().is_empty() && !self.password.is_empty();
+        let mut form = column![
+            text("Sign in").size(26),
+            text_input("Account name", &self.account)
+                .on_input(Message::AccountChanged)
+                .on_submit(Message::SubmitLogin)
+                .padding(10),
+            text_input("Password", &self.password)
+                .secure(true)
+                .on_input(Message::PasswordChanged)
+                .on_submit(Message::SubmitLogin)
+                .padding(10),
+            button(text("Sign in").width(Fill).center())
+                .width(Fill)
+                .padding(10)
+                .on_press_maybe(can_submit.then_some(Message::SubmitLogin)),
+            button(text("Sign in with a QR code").width(Fill).center())
+                .width(Fill)
+                .padding(10)
+                .style(button::secondary)
+                .on_press(Message::UseQr),
+        ];
+        if let Some(error) = error {
+            form = form.push(text(error).style(text::danger));
+        }
+        card(form)
+    }
+
+    fn code_view<'a>(&'a self, prompt: &'a str, mobile_approval: bool, error: Option<&'a str>) -> Element<'a, Message> {
+        let mut form = column![
+            text("Steam Guard").size(26),
+            text(prompt),
+            text_input("Code", &self.code)
+                .on_input(Message::CodeChanged)
+                .on_submit(Message::SubmitCode)
+                .padding(10),
+            row![
+                button("Cancel").style(button::secondary).on_press(Message::CancelLogin),
+                space().width(Fill),
+                button("Continue").on_press_maybe((!self.code.trim().is_empty()).then_some(Message::SubmitCode)),
+            ],
+        ];
+        if mobile_approval {
+            form = form.push(text("Or approve the sign-in in the Steam mobile app.").size(14));
+        }
+        if let Some(error) = error {
+            form = form.push(text(error).style(text::danger));
+        }
+        card(form)
+    }
+
+    fn library_view(&self) -> Element<'_, Message> {
+        let apps = self.library.as_deref().map(Vec::as_slice).unwrap_or_default();
+        let header = row![
+            text("Library").size(26),
+            space().width(Fill),
+            text(self.signed_in_as.as_deref().unwrap_or_default()).size(14),
+            button("Sign out").style(button::secondary).on_press(Message::Logout),
+        ]
+        .spacing(12)
+        .align_y(iced::Center);
+
+        let what = if self.show_all { "items" } else { "games" };
+        let tools = row![
+            text_input("Search", &self.filter).on_input(Message::FilterChanged).padding(8),
+            checkbox(self.show_all)
+                .label("Show tools, apps and DLC")
+                .on_toggle(Message::ShowAllChanged),
+            text(format!("{} {what}", self.visible.len())).size(14),
+        ]
+        .spacing(16)
+        .align_y(iced::Center);
+
+        let list: Element<'_, Message> = if self.visible.is_empty() {
+            center(text(if apps.is_empty() {
+                "This account owns no games yet."
+            } else {
+                "Nothing matches."
+            }))
+            .into()
+        } else {
+            self.virtual_list(apps)
+        };
+
+        column![header, tools, list].spacing(14).padding(20).into()
+    }
+
+    /// Builds only the rows in view; spacers stand in for the rest so the
+    /// scrollbar still matches the full list.
+    fn virtual_list<'a>(&'a self, apps: &'a [OwnedApp]) -> Element<'a, Message> {
+        let total = self.visible.len();
+        let first = ((self.scroll_y / ROW_HEIGHT) as usize).saturating_sub(OVERSCAN).min(total);
+        let shown = (self.viewport_height / ROW_HEIGHT).ceil() as usize + 2 * OVERSCAN;
+        let end = (first + shown).min(total);
+
+        let rows = self.visible[first..end].iter().map(|&i| app_row(&apps[i]));
+        let content = column![space().height(first as f32 * ROW_HEIGHT)]
+            .extend(rows)
+            .push(space().height((total - end) as f32 * ROW_HEIGHT))
+            .width(Fill);
+
+        scrollable(content)
+            .id(Self::library_id())
+            .on_scroll(Message::Scrolled)
+            .height(Fill)
+            .into()
+    }
+}
+
+fn app_row(app: &OwnedApp) -> Element<'_, Message> {
+    let kind = match app.kind {
+        AppKind::Game => "",
+        AppKind::Application => "App",
+        AppKind::Tool => "Tool",
+        AppKind::Demo => "Demo",
+        AppKind::Dlc => "DLC",
+        AppKind::Other => "Other",
+    };
+    container(
+        row![
+            text(&app.name).size(15).width(Fill),
+            text(kind).size(12),
+            text(app.appid).size(12).width(80).align_x(iced::Right),
+        ]
+        .spacing(12)
+        .align_y(iced::Center),
+    )
+    .height(ROW_HEIGHT)
+    .padding([0, 10])
+    .align_y(iced::Center)
+    .into()
+}
+
+/// A centered, fixed-width panel for the sign-in screens.
+fn card<'a>(content: iced::widget::Column<'a, Message>) -> Element<'a, Message> {
+    center(
+        container(content.spacing(14).align_x(iced::Center))
+            .width(380)
+            .padding(24)
+            .style(container::rounded_box),
+    )
+    .into()
+}
+
+/// Runs the `steam-core` client and forwards its updates as messages.
+fn client_worker() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(64, async |mut output| {
+        let (commands, mut updates) = steam_core::spawn();
+        let _ = output.send(Message::ClientReady(commands)).await;
+        while let Some(update) = updates.recv().await {
+            if output.send(Message::Client(update)).await.is_err() {
+                break;
+            }
+        }
+    })
 }

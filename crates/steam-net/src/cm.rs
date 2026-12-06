@@ -4,6 +4,9 @@ use serde::Deserialize;
 
 use crate::{Error, Result};
 
+/// HTTP client used for discovery, re-exported so callers need no direct `reqwest` dependency.
+pub type HttpClient = reqwest::Client;
+
 const DIRECTORY_URL: &str = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/";
 
 /// A CM server that accepts WebSocket connections.
@@ -45,7 +48,7 @@ struct DirectoryEntry {
 
 /// Fetches the WebSocket CM servers for `cell_id` (0 = let Steam choose),
 /// ordered from least to most loaded.
-pub async fn fetch_servers(http: &reqwest::Client, cell_id: u32) -> Result<Vec<CmServer>> {
+pub async fn fetch_servers(http: &HttpClient, cell_id: u32) -> Result<Vec<CmServer>> {
     let body: DirectoryResponse = http
         .get(DIRECTORY_URL)
         .query(&[("cellid", cell_id)])

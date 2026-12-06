@@ -33,8 +33,7 @@ pub const PROTOCOL_VERSION: u32 = 65580;
 /// How long a request waits for its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `EResult::OK`.
-const ERESULT_OK: i32 = 1;
+use crate::eresult::OK as ERESULT_OK;
 
 /// Something the CM sent that no request was waiting for.
 #[derive(Debug, Clone)]
@@ -54,7 +53,8 @@ pub struct Connection {
 struct Inner {
     outgoing: mpsc::UnboundedSender<WsMessage>,
     events: mpsc::UnboundedSender<Event>,
-    jobs: Mutex<HashMap<u64, oneshot::Sender<Packet>>>,
+    /// Open requests by job id. A request can get several replies (e.g. PICS).
+    jobs: Mutex<HashMap<u64, mpsc::UnboundedSender<Packet>>>,
     waiters: Mutex<Vec<(EMsg, oneshot::Sender<Packet>)>>,
     session: Mutex<Session>,
     next_job: AtomicU64,
@@ -164,6 +164,17 @@ impl Connection {
         self.call_with_header(emsg, self.inner.base_header(), body).await
     }
 
+    /// Sends a request that Steam answers in several parts, and collects the
+    /// replies until `is_last` returns `true` for one of them.
+    pub async fn call_many(
+        &self,
+        emsg: EMsg,
+        body: &impl prost::Message,
+        is_last: impl FnMut(&Packet) -> bool,
+    ) -> Result<Vec<Packet>> {
+        self.call_parts(emsg, self.inner.base_header(), body, is_last).await
+    }
+
     /// Calls a unified service method, e.g. `"Authentication.GetPasswordRSAPublicKey#1"`.
     ///
     /// Uses the non-authenticated variant until the connection is logged on.
@@ -225,18 +236,43 @@ impl Connection {
     async fn call_with_header(
         &self,
         emsg: EMsg,
-        mut header: CMsgProtoBufHeader,
+        header: CMsgProtoBufHeader,
         body: &impl prost::Message,
     ) -> Result<Packet> {
+        let mut parts = self.call_parts(emsg, header, body, |_| true).await?;
+        Ok(parts.remove(0))
+    }
+
+    async fn call_parts(
+        &self,
+        emsg: EMsg,
+        mut header: CMsgProtoBufHeader,
+        body: &impl prost::Message,
+        mut is_last: impl FnMut(&Packet) -> bool,
+    ) -> Result<Vec<Packet>> {
         let job = self.inner.next_job.fetch_add(1, Ordering::Relaxed);
         header.jobid_source = Some(job);
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         self.inner.jobs.lock().unwrap().insert(job, tx);
 
-        let result = match self.inner.send_packet(Packet::new(emsg, header, body)) {
-            Ok(()) => with_timeout(rx).await,
-            Err(err) => Err(err),
-        };
+        let result = async {
+            self.inner.send_packet(Packet::new(emsg, header, body))?;
+            let mut parts = Vec::new();
+            loop {
+                // The timeout applies to each part, so long multi-part replies are fine.
+                let packet = match tokio::time::timeout(REQUEST_TIMEOUT, rx.recv()).await {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => return Err(Error::Closed),
+                    Err(_) => return Err(Error::Timeout),
+                };
+                let last = is_last(&packet);
+                parts.push(packet);
+                if last {
+                    return Ok(parts);
+                }
+            }
+        }
+        .await;
         self.inner.jobs.lock().unwrap().remove(&job);
         result
     }
@@ -296,9 +332,10 @@ impl Inner {
         tracing::trace!(emsg = ?packet.emsg, job = packet.header.jobid_target(), "recv");
 
         let target = packet.header.jobid_target();
-        if target != u64::MAX
-            && let Some(tx) = self.jobs.lock().unwrap().remove(&target)
-        {
+        let job = (target != u64::MAX)
+            .then(|| self.jobs.lock().unwrap().get(&target).cloned())
+            .flatten();
+        if let Some(tx) = job {
             let _ = tx.send(packet);
             return;
         }

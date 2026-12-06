@@ -16,8 +16,9 @@ Early. Working today:
 - Connecting to Steam's CM servers over WebSocket, with heartbeats
 - Login with password + Steam Guard (email or mobile code, mobile approval) or QR code
 - Remembering the login in the OS keyring
+- Desktop app (`cargo run -p app --release`): sign-in screens and a searchable game library
 
-Next: the game library window.
+Next: caching the library between starts, then installing games.
 
 ## Layout
 
@@ -26,8 +27,8 @@ Next: the game library window.
 | `steam-proto` | Message types generated from the vendored `.proto` files |
 | `steam-net` | Server discovery, packet framing, connection, request/response matching |
 | `steam-auth` | Login flow and token storage |
-| `steam-core` | Session state shared by the UI (in progress) |
-| `app` | The iced desktop app (in progress) |
+| `steam-core` | Background client task (sign-in, reconnects), library loading, VDF parser |
+| `app` | The iced desktop app (binary `rusty-vapor`) |
 
 ## Building and testing
 

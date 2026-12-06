@@ -21,6 +21,10 @@ pub enum Error {
     #[error("timed out waiting for a response")]
     Timeout,
     /// Steam answered with a non-OK `EResult`.
-    #[error("Steam returned EResult {eresult}{}", message.as_deref().map(|m| format!(": {m}")).unwrap_or_default())]
+    #[error(
+        "Steam returned {} ({eresult}){}",
+        crate::eresult::name(*eresult).unwrap_or("EResult"),
+        message.as_deref().map(|m| format!(": {m}")).unwrap_or_default()
+    )]
     EResult { eresult: i32, message: Option<String> },
 }
