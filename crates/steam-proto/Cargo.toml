@@ -1,0 +1,13 @@
+[package]
+name = "steam-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost = "0.14.6"
+
+[build-dependencies]
+prost-build = "0.14.6"
+protox = "0.10.0"

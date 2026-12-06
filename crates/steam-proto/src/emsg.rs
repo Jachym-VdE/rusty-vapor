@@ -1,0 +1,74 @@
+//! Message ids (`EMsg`) for the Steam CM protocol.
+//!
+//! Only the values this client uses are listed. Unknown ids are kept as
+//! [`EMsg::Other`] so they can still be logged and passed on.
+
+/// Set on the wire `emsg` value when the message has a protobuf header.
+pub const PROTO_MASK: u32 = 0x8000_0000;
+
+macro_rules! emsgs {
+    ($($name:ident = $val:literal,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum EMsg {
+            $($name,)*
+            Other(u32),
+        }
+
+        impl EMsg {
+            pub const fn from_raw(raw: u32) -> Self {
+                match raw & !PROTO_MASK {
+                    $($val => EMsg::$name,)*
+                    other => EMsg::Other(other),
+                }
+            }
+
+            pub const fn raw(self) -> u32 {
+                match self {
+                    $(EMsg::$name => $val,)*
+                    EMsg::Other(v) => v,
+                }
+            }
+        }
+    };
+}
+
+emsgs! {
+    Multi = 1,
+    ServiceMethod = 146,
+    ServiceMethodResponse = 147,
+    ServiceMethodCallFromClient = 151,
+    ServiceMethodSendToClient = 152,
+    ClientHeartBeat = 703,
+    ClientLogOff = 706,
+    ClientLogOnResponse = 751,
+    ClientLoggedOff = 757,
+    ClientNewLoginKey = 5463,
+    ClientAccountInfo = 768,
+    ClientLicenseList = 780,
+    ClientServerUnavailable = 5500,
+    ClientLogon = 5514,
+    ClientPICSProductInfoRequest = 8903,
+    ClientPICSProductInfoResponse = 8904,
+    ClientPICSAccessTokenRequest = 8905,
+    ClientPICSAccessTokenResponse = 8906,
+    ClientHello = 9805,
+    ServiceMethodCallFromClientNonAuthed = 9804,
+}
+
+impl From<u32> for EMsg {
+    fn from(raw: u32) -> Self {
+        EMsg::from_raw(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_proto_mask() {
+        assert_eq!(EMsg::from_raw(751 | PROTO_MASK), EMsg::ClientLogOnResponse);
+        assert_eq!(EMsg::ClientLogon.raw(), 5514);
+        assert_eq!(EMsg::from_raw(42), EMsg::Other(42));
+    }
+}
