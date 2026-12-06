@@ -14,4 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saved login in the OS keyring
 - Desktop app with sign-in screens and a searchable game library
 
+### Changed
+
+- The saved login is stored in the OS keyring under `rusty-vapor` instead of
+  `amazing-steam`. An existing login is moved over automatically on first start.
+
 [Unreleased]: https://github.com/janzezno/rusty-vapor/commits/main
