@@ -88,6 +88,26 @@ weekly in CI to catch changes on Valve's side.
 login. Third-party clients go against the Steam Subscriber Agreement, so use an
 account you can afford to lose, and never commit or paste its credentials.
 
+## Commits and branches
+
+Work on a short-lived branch (in your fork, or here for maintainers) and open
+a pull request against `main`. Any branch name is fine.
+
+Pull requests are squash-merged, so each one lands as a single commit titled
+after the PR. Write the **PR title** as `area: summary`, where the area is the
+crate or part of the repo you changed and the summary is imperative and
+lowercase:
+
+```
+steam-net: reconnect after heartbeat timeout
+steam-auth: support QR login refresh
+app: show install size in the library
+ci: cache cargo registry on Windows
+docs: explain live tests
+```
+
+Commits inside your branch can be messy; they disappear in the squash.
+
 ## Changelog
 
 If users will notice your change, add a line under "Unreleased" in
