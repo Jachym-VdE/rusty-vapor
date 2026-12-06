@@ -70,10 +70,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marks it read on Steam's other clients too. A friend's typing shows for a
   few seconds. On Linux, a message that arrives while the window isn't focused
   shows as a desktop notification, one per friend.
+- Game artwork from Steam's image CDN. The library list shows each game's
+  icon. Covers, hero banners and logos are fetched the same way for the views
+  that will use them. Pictures are fetched only for what is on screen, shrunk
+  to the size they are shown at, and kept in `~/.cache/rusty-vapor/art`;
+  pictures Steam doesn't have are remembered, so they aren't asked for again.
+  The library cache is fetched again in full once, to learn where each game's
+  pictures are.
 
 ### Changed
 
 - The saved login is stored in the OS keyring under `rusty-vapor` instead of
   `amazing-steam`. An existing login is moved over automatically on first start.
+- New look: a dark theme with a purple accent, the Inter typeface and Lucide
+  icons (both bundled under `crates/app/assets/fonts`, with their licences). A
+  nav rail on the left switches between Library, Store, Downloads and Settings
+  (the last three are placeholders for now), and a status bar at the bottom
+  shows the current download and opens the friends panel. Library rows show a
+  game's actions in place of plain buttons, with Install appearing on hover.
+  The friends panel shows status dots on avatars, and incoming friend requests
+  fold into one row. The sign-in screens were redone to match.
 
 [Unreleased]: https://github.com/janzezno/rusty-vapor/commits/main
