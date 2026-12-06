@@ -6,8 +6,11 @@ the approach before you spend time on it.
 
 ## Getting started
 
-You need a recent stable Rust (see `rust-version` in [`Cargo.toml`](Cargo.toml)).
+You need Rust 1.90 or newer (`rust-version` in [`Cargo.toml`](Cargo.toml)).
 No system `protoc` or other native libraries are required.
+
+The minimum Rust version may go up in any release while the project is pre-1.0;
+when it does, CHANGELOG.md says so.
 
 ```sh
 cargo run -p app --release        # the desktop app
@@ -41,6 +44,21 @@ Set `RUST_LOG` to see more, e.g. `RUST_LOG=steam_net=debug,steam_auth=debug`.
   and machine auth data must not appear in logs, errors or panics.
 - **Don't use "Steam" in product names.** Crate names that describe the
   protocol (like `steam-net`) are fine; the app itself is rusty-vapor.
+
+## Out of scope
+
+These won't be accepted, however they're implemented:
+
+- Bypassing DRM, ownership or license checks, or family-sharing limits
+- Anything that touches anti-cheat (VAC or others)
+- Automation that abuses the network: mass account creation, spam, botting
+  trades or the market, faking playtime or achievements
+
+## Issues
+
+Search the existing issues before opening a new one. If yours is already
+there, add a 👍 reaction instead of a "+1" comment; reactions are how
+popularity gets measured.
 
 ## Before you open a pull request
 

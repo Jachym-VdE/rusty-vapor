@@ -2,6 +2,15 @@ name: Feature request
 description: Suggest something the client should do
 labels: [enhancement]
 body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you file
+      options:
+        - label: I searched [existing issues](https://github.com/janzezno/rusty-vapor/issues?q=is%3Aissue) and this hasn't been suggested yet.
+          required: true
+        - label: This isn't on the [out-of-scope list](https://github.com/janzezno/rusty-vapor/blob/main/CONTRIBUTING.md#out-of-scope).
+          required: true
   - type: textarea
     id: what
     attributes:

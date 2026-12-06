@@ -7,6 +7,15 @@ body:
       value: |
         Before posting logs or screenshots, check they don't show your password,
         Steam Guard codes, refresh tokens or QR login codes.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you file
+      options:
+        - label: I searched [existing issues](https://github.com/janzezno/rusty-vapor/issues?q=is%3Aissue) and this isn't a duplicate.
+          required: true
+        - label: I can reproduce this on the latest commit of `main`.
+          required: true
   - type: textarea
     id: what
     attributes:
