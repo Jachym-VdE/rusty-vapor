@@ -553,7 +553,12 @@ fn install_controls<'a>(app: &'a OwnedApp, state: &RowState<'a>) -> Element<'a, 
             note("Preparing…").into(),
             icon_button(icons::PAUSE, "Pause", Some(Message::Pause(id))),
         ]),
-        Some(InstallState::Downloading { done, total, rate }) => {
+        Some(InstallState::Downloading {
+            done,
+            total,
+            network_rate,
+            ..
+        }) => {
             let percent = crate::library::percent(*done, *total);
             line(vec![
                 progress_bar(0.0..=100.0, percent)
@@ -561,7 +566,7 @@ fn install_controls<'a>(app: &'a OwnedApp, state: &RowState<'a>) -> Element<'a, 
                     .girth(6)
                     .style(theme::progress)
                     .into(),
-                note(format!("{percent:.0}% · {}/s", human_size(*rate)))
+                note(format!("{percent:.0}% · {}/s", human_size(*network_rate)))
                     .width(110)
                     .into(),
                 icon_button(icons::PAUSE, "Pause", Some(Message::Pause(id))),

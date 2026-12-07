@@ -549,12 +549,17 @@ fn action<'a>(app: &'a OwnedApp, state: &RowState<'a>) -> Element<'a, Message> {
             note("Preparing…").width(Fill).into(),
             icon_button(icons::PAUSE, "Pause", Some(Message::Pause(id))),
         ]),
-        Some(InstallState::Downloading { done, total, rate }) => {
+        Some(InstallState::Downloading {
+            done,
+            total,
+            network_rate,
+            ..
+        }) => {
             let percent = crate::library::percent(*done, *total);
             column![
                 progress_bar(0.0..=100.0, percent).girth(5).style(theme::progress),
                 line(vec![
-                    note(format!("{percent:.0}% · {}/s", human_size(*rate)))
+                    note(format!("{percent:.0}% · {}/s", human_size(*network_rate)))
                         .width(Fill)
                         .into(),
                     icon_button(icons::PAUSE, "Pause", Some(Message::Pause(id))),
