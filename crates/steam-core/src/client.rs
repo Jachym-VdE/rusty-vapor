@@ -30,7 +30,7 @@ use crate::art::{self, ArtIndex, ArtKind, ArtRequest, ArtSender};
 use crate::cache::{self, LibraryCache};
 use crate::friends::{FriendsView, Status};
 use crate::games::{Account, GameState, Games, LaunchInfo};
-use crate::installer::{InstallState, Installer, Session};
+use crate::installer::{InstallState, Installer, Session, VerifyResult};
 use crate::launch::LaunchOption;
 use crate::library::{self, OwnedApp};
 use crate::social::Social;
@@ -53,6 +53,10 @@ pub enum Command {
     /// Stop an install; installing again resumes it.
     Pause(u32),
     Uninstall(u32),
+    /// Check an installed app's files and repair what doesn't match. Waits
+    /// in the install queue; [`Command::Pause`] stops it and
+    /// [`Command::Install`] carries it on.
+    Verify(u32),
     /// Start an installed game with one of its launch options.
     Launch {
         appid: u32,
@@ -122,6 +126,15 @@ pub enum Update {
     Library(Arc<Vec<OwnedApp>>),
     /// Apps that are installed, queued or installing. Apps not listed are not installed.
     Installs(Arc<HashMap<u32, InstallState>>),
+    /// A check of an app's files ([`Command::Verify`]) ended, comes after
+    /// the [`Update::Installs`] that shows the app installed again. At
+    /// start, also sent as paused for each check an earlier run stopped.
+    Verified {
+        /// The app whose files were checked.
+        appid: u32,
+        /// How it ended.
+        result: VerifyResult,
+    },
     /// Games that are running, stopping or failed to start. Games not listed aren't running.
     Games(Arc<HashMap<u32, GameState>>),
     /// Proton builds and choices, and which games need a Steam client.
@@ -750,8 +763,12 @@ const ACHIEVEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const FRIENDS_INTERVAL: Duration = Duration::from_millis(250);
 
 impl Client {
-    fn tell_installs(&self) {
+    /// Sends the install states, then how any file checks ended with them.
+    fn tell_installs(&mut self) {
         self.tell(Update::Installs(self.installer.states()));
+        for (appid, result) in self.installer.take_verify_results() {
+            self.tell(Update::Verified { appid, result });
+        }
         let installed = Arc::new(self.installer.ready_apps());
         self.update_games(|a| a.installed = installed);
     }
@@ -788,13 +805,14 @@ impl Client {
     async fn on_command(&mut self, command: Command, conn: Option<&Connection>) -> Changed {
         match command {
             // A running game's files stay as they are.
-            Command::Install(appid) | Command::Pause(appid) | Command::Uninstall(appid)
+            Command::Install(appid) | Command::Pause(appid) | Command::Uninstall(appid) | Command::Verify(appid)
                 if self.games.is_running(appid) =>
             {
                 Changed::default()
             }
             Command::Install(appid) => self.install_command(|i| i.enqueue(appid)),
             Command::Pause(appid) => self.install_command(|i| i.pause(appid)),
+            Command::Verify(appid) => self.install_command(|i| i.enqueue_verify(appid)),
             Command::Uninstall(appid) => {
                 self.installer.uninstall(appid).await;
                 self.install_command(|_| {})
