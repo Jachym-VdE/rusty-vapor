@@ -1,14 +1,15 @@
 //! The downloads page: what is downloading, what waits, and what finished.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use iced::widget::{button, canvas, column, container, image, progress_bar, row, scrollable, space, stack, text};
 use iced::{Center, ContentFit, Element, Fill};
 use steam_core::art::ArtKind;
-use steam_core::installer::InstallState;
+use steam_core::installer::{InstallState, VerifyResult};
 
 use crate::library::{human_size, note, small};
-use crate::ui::{caps, hint, icon, icon_button, icon_label, page_title, seeded_color};
+use crate::ui::{caps, hint, icon, icon_button, icon_label, one_line, page_title, seeded_color};
 use crate::{App, Message, icons, speed, theme};
 
 const HERO_HEIGHT: f32 = 170.0;
@@ -43,12 +44,24 @@ impl App {
         found
     }
 
+    /// Installed apps whose file check ended as `keep` says, sorted by name.
+    fn checks_where(&self, keep: impl Fn(&VerifyResult) -> bool) -> Vec<(u32, &VerifyResult)> {
+        let mut found: Vec<_> = self
+            .verified
+            .iter()
+            .filter(|(_, result)| keep(result))
+            .map(|(&appid, result)| (appid, result))
+            .collect();
+        found.sort_by_key(|&(appid, _)| (self.app_name(appid).to_lowercase(), appid));
+        found
+    }
+
     /// The pictures this page draws, for `WantArt`.
     pub(crate) fn downloads_art(&self) -> Vec<(u32, ArtKind)> {
         let mut wanted = Vec::new();
         for (&appid, state) in self.installs.iter() {
             match state {
-                InstallState::Downloading { .. } | InstallState::Preparing => {
+                InstallState::Downloading { .. } | InstallState::Verifying { .. } | InstallState::Preparing => {
                     wanted.push((appid, ArtKind::Hero));
                     wanted.push((appid, ArtKind::Logo));
                     wanted.push((appid, ArtKind::Cover));
@@ -61,16 +74,29 @@ impl App {
             wanted.extend([ArtKind::Hero, ArtKind::Logo, ArtKind::Cover].map(|kind| (banner.appid, kind)));
         }
         wanted.extend(self.finished.iter().map(|&appid| (appid, ArtKind::Icon)));
+        wanted.extend(self.verified.keys().map(|&appid| (appid, ArtKind::Icon)));
         wanted
     }
 
     pub(crate) fn downloads_view(&self) -> Element<'_, Message> {
-        let active = self.installs_where(|s| matches!(s, InstallState::Downloading { .. } | InstallState::Preparing));
+        let active = self.installs_where(|s| {
+            matches!(
+                s,
+                InstallState::Downloading { .. } | InstallState::Verifying { .. } | InstallState::Preparing
+            )
+        });
         let queued = self.installs_where(|s| matches!(s, InstallState::Queued));
         let paused = self.installs_where(|s| matches!(s, InstallState::Paused(_)));
         let failed = self.installs_where(|s| matches!(s, InstallState::Failed(_)));
+        let paused_checks = self.checks_where(|r| matches!(r, VerifyResult::Paused));
+        let failed_checks = self.checks_where(|r| matches!(r, VerifyResult::Failed(_)));
 
-        let nothing = active.is_empty() && queued.is_empty() && paused.is_empty() && failed.is_empty();
+        let nothing = active.is_empty()
+            && queued.is_empty()
+            && paused.is_empty()
+            && failed.is_empty()
+            && paused_checks.is_empty()
+            && failed_checks.is_empty();
         let mut page = column![page_title(
             "Downloads",
             (!nothing).then(|| match (active.len(), queued.len()) {
@@ -113,13 +139,22 @@ impl App {
             );
         }
 
-        for (title, items) in [("Queued", queued), ("Paused", paused), ("Failed", failed)] {
-            if !items.is_empty() {
-                page = page.push(self.section(
-                    title,
-                    items.len(),
-                    items.into_iter().map(|(id, s)| self.queue_row(id, s)),
-                ));
+        for (title, items, checks) in [
+            ("Queued", queued, Vec::new()),
+            ("Paused", paused, paused_checks),
+            ("Failed", failed, failed_checks),
+        ] {
+            if !items.is_empty() || !checks.is_empty() {
+                page = page.push(
+                    self.section(
+                        title,
+                        items.len() + checks.len(),
+                        items
+                            .into_iter()
+                            .map(|(id, s)| self.queue_row(id, s))
+                            .chain(checks.into_iter().map(|(id, r)| self.check_row(id, r))),
+                    ),
+                );
             }
         }
         if !self.finished.is_empty() {
@@ -218,34 +253,49 @@ impl App {
         } else {
             String::new()
         };
-        let (status, percent, detail): (&str, f32, String) = match state {
-            InstallState::Downloading {
-                done,
-                total,
-                rate,
-                network_rate,
-            } => {
+        let (status, percent, detail): (Cow<'a, str>, f32, String) = match state {
+            InstallState::Downloading { done, total, rate, .. } | InstallState::Verifying { done, total, rate, .. } => {
                 let left = total.saturating_sub(*done);
                 let eta = if *rate > 0 {
                     format!(" · {} left", duration(left / rate))
                 } else {
                     String::new()
                 };
-                let speed = if with_speed {
-                    String::new()
-                } else {
-                    format!(" · {}/s", human_size(*network_rate))
+                // A check reads files: its speed is a disk read, so it goes in
+                // this line. A download's speed is in the speed figures, or
+                // here when the card has none.
+                let speed = match state {
+                    InstallState::Verifying { .. } => format!(" · {}/s", human_size(*rate)),
+                    InstallState::Downloading { network_rate, .. } if !with_speed => {
+                        format!(" · {}/s", human_size(*network_rate))
+                    }
+                    _ => String::new(),
+                };
+                let (status, found): (Cow<'a, str>, String) = match state {
+                    InstallState::Verifying { damaged: 0, .. } => ("Checking files".into(), String::new()),
+                    InstallState::Verifying { damaged, .. } => (
+                        "Checking files".into(),
+                        format!(" · {} so far", crate::library::damaged_files(*damaged)),
+                    ),
+                    InstallState::Downloading {
+                        repairing: Some(count), ..
+                    } => (
+                        format!("Repairing {}", crate::library::damaged_files(*count)).into(),
+                        String::new(),
+                    ),
+                    _ => ("Downloading".into(), String::new()),
                 };
                 (
-                    "Downloading",
+                    status,
                     crate::library::percent(*done, *total),
-                    format!("{} of {}{speed}{eta}", human_size(*done), human_size(*total)),
+                    format!("{} of {}{speed}{eta}{found}", human_size(*done), human_size(*total)),
                 )
             }
-            InstallState::Preparing => ("Preparing", 0.0, "Fetching the file list and keys…".to_owned()),
+            InstallState::Preparing => ("Preparing".into(), 0.0, "Fetching the file list and keys…".to_owned()),
             // On the banner while paused or waiting to resume: as far as it got.
-            InstallState::Paused(reason) => (reason.as_str(), crate::library::percent(done, total), so_far),
-            _ => ("Queued", crate::library::percent(done, total), so_far),
+            // The reason can be a long error: it goes in a tooltip.
+            InstallState::Paused(_) => ("Paused".into(), crate::library::percent(done, total), so_far),
+            _ => ("Queued".into(), crate::library::percent(done, total), so_far),
         };
         let downloading = matches!(state, InstallState::Downloading { .. });
 
@@ -267,18 +317,33 @@ impl App {
                 .on_press(message),
             tip,
         );
+        // One line, whatever its length; a pause for a reason other than
+        // the pause button says why in a tooltip.
+        let status_text = text(status).size(theme::META).font(theme::MEDIUM).style(theme::muted);
+        let status_row = match state {
+            InstallState::Paused(reason) if reason != "Paused" => row![
+                hint(
+                    row![
+                        icon(icons::ALERT, 12).style(theme::colored(theme::WARNING)),
+                        status_text
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                    reason.as_str(),
+                ),
+                space().width(Fill),
+            ],
+            _ => row![one_line(status_text)],
+        };
         let info = info
             .push(space().height(Fill))
             .push(
-                row![
-                    text(status).size(theme::META).font(theme::MEDIUM).style(theme::muted),
-                    space().width(Fill),
-                    if !matches!(state, InstallState::Preparing) && percent > 0.0 {
-                        text(format!("{percent:.0}%")).size(theme::META).font(theme::MEDIUM)
-                    } else {
-                        text("")
-                    },
-                ]
+                if !matches!(state, InstallState::Preparing) && percent > 0.0 {
+                    status_row.push(text(format!("{percent:.0}%")).size(theme::META).font(theme::MEDIUM))
+                } else {
+                    status_row
+                }
+                .spacing(8)
                 .align_y(Center),
             )
             .push(progress_bar(0.0..=100.0, percent).girth(4).style(theme::progress))
@@ -356,10 +421,35 @@ impl App {
         self.game_row(appid, status, actions)
     }
 
+    /// A file check that was paused or failed. The game is installed, so
+    /// carrying on is another check.
+    fn check_row<'a>(&'a self, appid: u32, result: &'a VerifyResult) -> Element<'a, Message> {
+        let (status, action): (Element<'a, Message>, _) = match result {
+            VerifyResult::Failed(reason) => (
+                text(format!("File check: {reason}"))
+                    .size(12)
+                    .style(theme::colored(theme::DANGER))
+                    .into(),
+                icon_label(icons::REFRESH, "Retry", 13),
+            ),
+            _ => (note("File check paused").into(), icon_label(icons::PLAY, "Resume", 13)),
+        };
+        let action = small(action, Message::Verify(appid)).style(theme::primary).into();
+        self.game_row(appid, status, action)
+    }
+
     fn finished_row<'a>(&'a self, appid: u32) -> Element<'a, Message> {
+        let status = match self.verified.get(&appid) {
+            Some(VerifyResult::Done { repaired: 0 }) => "Files checked: all intact".to_owned(),
+            Some(&VerifyResult::Done { repaired }) => {
+                format!("Files checked: {} repaired", crate::library::damaged_files(repaired))
+            }
+            // Paused and failed checks show in their own sections.
+            _ => "Installed".to_owned(),
+        };
         self.game_row(
             appid,
-            note("Installed").into(),
+            note(status).into(),
             small(icon_label(icons::LIBRARY, "Open", 13), Message::OpenGame(appid))
                 .style(theme::quiet)
                 .into(),
@@ -407,16 +497,26 @@ fn duration(seconds: u64) -> String {
 /// client doesn't say how far a paused download got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Banner {
+    /// The game it shows.
     pub appid: u32,
+    /// How far its download or file check got, in bytes, when last seen in
+    /// progress: shown while it is paused or waiting to resume.
     pub done: u64,
     pub total: u64,
 }
 
 /// Which download the banner shows once the installs have changed. A game
-/// preparing or downloading takes it; with none, the game it showed keeps it
-/// while paused or waiting to resume, until another game starts.
+/// preparing, downloading or having its files checked takes it; with none,
+/// the game it showed keeps it while paused or waiting to resume, until
+/// another game starts. (A paused file check leaves the game installed, so
+/// it leaves the banner for the Paused list.)
 pub fn next_banner(previous: Option<Banner>, installs: &HashMap<u32, InstallState>) -> Option<Banner> {
-    let running = |state: &InstallState| matches!(state, InstallState::Downloading { .. } | InstallState::Preparing);
+    let running = |state: &InstallState| {
+        matches!(
+            state,
+            InstallState::Downloading { .. } | InstallState::Verifying { .. } | InstallState::Preparing
+        )
+    };
     let first = |keep: fn(&InstallState) -> bool| {
         installs
             .iter()
@@ -427,7 +527,7 @@ pub fn next_banner(previous: Option<Banner>, installs: &HashMap<u32, InstallStat
     let appid = previous
         .map(|b| b.appid)
         .filter(|appid| installs.get(appid).is_some_and(running))
-        .or_else(|| first(|s| matches!(s, InstallState::Downloading { .. })))
+        .or_else(|| first(|s| matches!(s, InstallState::Downloading { .. } | InstallState::Verifying { .. })))
         .or_else(|| first(|s| matches!(s, InstallState::Preparing)));
     let Some(appid) = appid else {
         return previous.filter(|b| {
@@ -438,7 +538,9 @@ pub fn next_banner(previous: Option<Banner>, installs: &HashMap<u32, InstallStat
         });
     };
     let (done, total) = match installs.get(&appid) {
-        Some(&InstallState::Downloading { done, total, .. }) => (done, total),
+        Some(&InstallState::Downloading { done, total, .. } | &InstallState::Verifying { done, total, .. }) => {
+            (done, total)
+        }
         _ => previous
             .filter(|b| b.appid == appid)
             .map_or((0, 0), |b| (b.done, b.total)),
@@ -450,7 +552,10 @@ pub fn next_banner(previous: Option<Banner>, installs: &HashMap<u32, InstallStat
 pub fn in_progress(state: &InstallState) -> bool {
     matches!(
         state,
-        InstallState::Queued | InstallState::Preparing | InstallState::Downloading { .. }
+        InstallState::Queued
+            | InstallState::Preparing
+            | InstallState::Verifying { .. }
+            | InstallState::Downloading { .. }
     )
 }
 
@@ -485,6 +590,7 @@ mod tests {
             total: 100,
             rate: 1,
             network_rate: 1,
+            repairing: None,
         }
     }
 
@@ -549,6 +655,20 @@ mod tests {
         assert_eq!(next_banner(banner(1, 100), &installed), None);
         let failed = installs([(1, InstallState::Failed("Disk full".into()))]);
         assert_eq!(next_banner(banner(1, 40), &failed), None);
+    }
+
+    #[test]
+    fn a_file_check_takes_the_banner() {
+        let checking = installs([(
+            2,
+            InstallState::Verifying {
+                done: 10,
+                total: 100,
+                rate: 1,
+                damaged: 0,
+            },
+        )]);
+        assert_eq!(next_banner(None, &checking), banner(2, 10));
     }
 
     #[test]

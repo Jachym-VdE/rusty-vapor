@@ -3,6 +3,7 @@
 //! All network work happens in the `steam-core` client task. This file only
 //! keeps screen state, renders it, and turns button presses into commands.
 
+mod clock;
 mod downloads;
 mod friends;
 mod game;
@@ -26,7 +27,7 @@ use shell::{Account, DownloadSummary, Page};
 use steam_core::art::{ArtIndex, ArtKind};
 use steam_core::friends::{FriendsView, Status};
 use steam_core::games::{GameState, LaunchInfo};
-use steam_core::installer::InstallState;
+use steam_core::installer::{InstallState, VerifyResult};
 use steam_core::launch::LaunchOption;
 use steam_core::{Achievement, Command, CommandSender, OwnedApp, Update};
 
@@ -82,6 +83,8 @@ enum Message {
     Uninstall(u32),
     /// Open the game's install folder in the file manager.
     BrowseFiles(u32),
+    /// Check the game's files and repair what doesn't match.
+    Verify(u32),
     Launch(u32, LaunchOption),
     Stop(u32),
     SetCompatTool(u32, String),
@@ -163,6 +166,9 @@ struct App {
     confirm_uninstall: Option<u32>,
     /// Why the file manager didn't open, and for which app.
     browse_error: Option<(u32, String)>,
+    /// How the last file check of each app ended, while the app stays
+    /// installed.
+    verified: HashMap<u32, VerifyResult>,
     /// The library row under the pointer.
     hovered: Option<(u32, library::Spot)>,
     /// Pictures on disk.
@@ -225,6 +231,7 @@ impl App {
             last_played: Arc::default(),
             confirm_uninstall: None,
             browse_error: None,
+            verified: HashMap::new(),
             hovered: None,
             art: Arc::default(),
             art_requested: HashSet::new(),
@@ -343,6 +350,7 @@ impl App {
                 self.send(Command::Uninstall(appid));
             }
             Message::BrowseFiles(appid) => self.browse_files(appid),
+            Message::Verify(appid) => self.send(Command::Verify(appid)),
             Message::Launch(appid, option) => self.send(Command::Launch { appid, option }),
             Message::Stop(appid) => self.send(Command::Stop(appid)),
             Message::SetCompatTool(appid, tool) => self.send(Command::SetCompatTool {
@@ -500,6 +508,14 @@ impl App {
                 }
                 self.want_art();
             }
+            Update::Verified { appid, result } => {
+                if !matches!(result, VerifyResult::Done { .. }) {
+                    // Not completed: it shows with the paused or failed
+                    // downloads instead.
+                    self.finished.retain(|id| *id != appid);
+                }
+                self.verified.insert(appid, result);
+            }
             Update::Installs(installs) => {
                 for (appid, state) in installs.iter() {
                     let was_busy = self.installs.get(appid).is_some_and(downloads::in_progress);
@@ -515,6 +531,10 @@ impl App {
                     self.speed_graph.clear();
                 }
                 self.download_banner = banner;
+                // A check's result holds only until the app is queued,
+                // updated or uninstalled.
+                self.verified
+                    .retain(|appid, _| matches!(installs.get(appid), Some(InstallState::Installed { .. })));
                 self.installs = installs;
                 if self.page == Page::Downloads {
                     self.want_these(self.downloads_art());
@@ -743,7 +763,7 @@ impl App {
         let active = self
             .installs
             .iter()
-            .find(|(_, s)| matches!(s, InstallState::Downloading { .. }))
+            .find(|(_, s)| matches!(s, InstallState::Downloading { .. } | InstallState::Verifying { .. }))
             .or_else(|| self.installs.iter().find(|(_, s)| matches!(s, InstallState::Preparing)))
             .map(|(&appid, state)| (name(appid), state));
         let queued = self

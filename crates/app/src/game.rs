@@ -8,12 +8,12 @@ use iced::{Center, ContentFit, Element, Fill};
 use steam_core::art::ArtKind;
 use steam_core::depots::Platform;
 use steam_core::games::GameState;
-use steam_core::installer::InstallState;
+use steam_core::installer::{InstallState, VerifyResult};
 use steam_core::installs::LibraryFolder;
 use steam_core::launch;
 use steam_core::{AppKind, OwnedApp};
 
-use crate::library::{Choice, human_size, note, small};
+use crate::library::{Choice, note, small};
 use crate::shell::Page;
 use crate::ui::{ago, avatar, caps, hint, icon, icon_button, icon_label, placeholder, presence_color, seeded_color};
 use crate::{App, Message, icons, theme};
@@ -186,11 +186,13 @@ impl App {
         .into()
     }
 
-    /// Launch options, compatibility tool and uninstall.
+    /// Launch options, compatibility tool, file check and uninstall.
     fn manage<'a>(&'a self, app: &'a OwnedApp) -> Element<'a, Message> {
         let id = app.appid;
         let mut items = column![caps("Manage")].spacing(12);
         let installed = matches!(self.installs.get(&id), Some(InstallState::Installed { .. }));
+        // Its files may be open or changing while it runs.
+        let running = matches!(self.games.get(&id), Some(GameState::Running | GameState::Stopping));
 
         if let Some(InstallState::Installed { windows_build, .. }) = self.installs.get(&id) {
             let platform = if *windows_build {
@@ -239,7 +241,11 @@ impl App {
             button(icon_label(icons::FOLDER_OPEN, "Browse local files", 13))
                 .padding([5, 12])
                 .style(theme::quiet_on_card)
-                .on_press_maybe(installed.then_some(Message::BrowseFiles(id)))
+                .on_press_maybe(installed.then_some(Message::BrowseFiles(id))),
+            button(icon_label(icons::SHIELD_CHECK, "Verify files", 13))
+                .padding([5, 12])
+                .style(theme::quiet_on_card)
+                .on_press_maybe((installed && !running).then_some(Message::Verify(id))),
         ]
         .spacing(8);
         if installed
@@ -264,6 +270,31 @@ impl App {
             }
         }
         items = items.push(buttons.align_y(Center).wrap().vertical_spacing(8));
+        match self.verified.get(&id) {
+            Some(VerifyResult::Done { repaired: 0 }) => items = items.push(note("Checked: all files are intact.")),
+            Some(VerifyResult::Done { repaired: 1 }) => {
+                items = items.push(note("Checked: 1 damaged or missing file was repaired."));
+            }
+            Some(VerifyResult::Done { repaired }) => {
+                items = items.push(note(format!(
+                    "Checked: {repaired} damaged or missing files were repaired."
+                )));
+            }
+            Some(VerifyResult::Failed(error)) => {
+                items = items.push(
+                    text(format!(
+                        "The file check stopped: {error}. Verify files again to carry on."
+                    ))
+                    .size(12)
+                    .style(theme::colored(theme::DANGER))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                );
+            }
+            Some(VerifyResult::Paused) => {
+                items = items.push(note("The file check is paused. Verify files again to carry on."));
+            }
+            None => {}
+        }
         if let Some((_, error)) = self.browse_error.as_ref().filter(|(appid, _)| *appid == id) {
             items = items.push(
                 text(error)
@@ -455,12 +486,7 @@ fn main_action<'a>(
         .spacing(8)
         .align_y(Center)
         .into(),
-        Some(InstallState::Downloading {
-            done,
-            total,
-            network_rate,
-            ..
-        }) => {
+        Some(state @ (InstallState::Downloading { done, total, .. } | InstallState::Verifying { done, total, .. })) => {
             let percent = crate::library::percent(*done, *total);
             row![
                 column![
@@ -468,7 +494,7 @@ fn main_action<'a>(
                         .length(ACTION_WIDTH)
                         .girth(6)
                         .style(theme::progress),
-                    note(format!("{percent:.0}% · {}/s", human_size(*network_rate))),
+                    note(crate::library::progress_note(state, percent)),
                 ]
                 .spacing(6),
                 icon_button(icons::PAUSE, "Pause", Some(Message::Pause(id))),

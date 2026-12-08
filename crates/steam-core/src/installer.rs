@@ -4,14 +4,19 @@
 //! holding a clone of the CM connection; stopping it (pause, sign-out, lost
 //! connection) is safe at any point because progress is kept on disk (see
 //! [`crate::installs`]) and the next run carries on from there.
+//!
+//! A check of an installed app's files ("Verify files") is a job in the same
+//! queue: it reads every file against the installed manifests, then repairs
+//! what doesn't match through the same path as an update.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use steam_content::verify::{self, FileCheck};
 use steam_content::{CdnClient, Manifest, cdn, install, keys};
 use steam_net::Connection;
 
@@ -32,6 +37,19 @@ pub enum InstallState {
     Queued,
     /// Fetching app info, keys and manifests.
     Preparing,
+    /// Reading the installed files to check them. A repair of what doesn't
+    /// match shows as `Downloading`.
+    Verifying {
+        /// Bytes read so far.
+        done: u64,
+        /// Bytes to read in all, leaving out files an earlier run of the
+        /// check already passed.
+        total: u64,
+        /// Recent speed in bytes per second.
+        rate: u64,
+        /// Damaged or missing entries found so far.
+        damaged: usize,
+    },
     Downloading {
         /// Bytes written so far and in all, uncompressed.
         done: u64,
@@ -43,9 +61,30 @@ pub enum InstallState {
         /// second. Chunks are compressed, so it is usually below `rate`; the
         /// bandwidth limit applies to it.
         network_rate: u64,
+        /// For the repair after a file check: how many damaged or missing
+        /// entries it makes again.
+        repairing: Option<usize>,
     },
     /// Stopped before it finished; installing again resumes it.
     Paused(String),
+    Failed(String),
+}
+
+/// How a check of an app's files ("Verify files") ended. The app stays
+/// installed and can be launched whatever the outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyResult {
+    /// Every file, directory and link matches the installed manifests.
+    Done {
+        /// How many of them the check had to make again, over every run of
+        /// it; 0 when all were intact.
+        repaired: usize,
+    },
+    /// Stopped by the player or by signing out. Checking again carries on
+    /// where it stopped.
+    Paused,
+    /// Stopped by an error, kept as the message. Checking again carries on
+    /// where it stopped.
     Failed(String),
 }
 
@@ -113,25 +152,47 @@ pub(crate) struct Installer {
     queue: VecDeque<u32>,
     running: Option<Running>,
     bandwidth_limit: Arc<AtomicU64>,
+    /// Apps with a file check queued or running, and whether an update was
+    /// available before it, to show again once it ends.
+    verifying: HashMap<u32, bool>,
+    /// File checks that ended since [`Installer::take_verify_results`].
+    verify_results: Vec<(u32, VerifyResult)>,
 }
 
 struct Running {
     appid: u32,
-    task: AbortOnDrop<Result<InstalledApp, JobError>>,
+    task: AbortOnDrop<Result<Finished, JobError>>,
     counters: Arc<Counters>,
     /// Last sample for the speeds: when, and bytes done and received then.
     sampled: (Instant, u64, u64),
     rate: f64,
     network_rate: f64,
+    /// Whether the last sample was of a file check, to start the speed over
+    /// when the check turns into a repair.
+    checking: bool,
+}
+
+/// How a job ended well.
+pub(crate) struct Finished {
+    /// The app as installed now; for a file check, as it was.
+    pub app: InstalledApp,
+    /// For a file check: how many files, directories and links it made
+    /// again, over every run of it. `None` for an install or update.
+    pub repaired: Option<usize>,
 }
 
 #[derive(Default)]
 struct Counters {
+    /// Bytes written, or read while checking files.
     done: AtomicU64,
     /// Bytes received from the content servers, shared with the CDN client.
     received: Arc<AtomicU64>,
     /// 0 while preparing.
     total: AtomicU64,
+    /// Files are being checked, not written.
+    checking: AtomicBool,
+    /// Damaged entries a file check found; 0 for an install.
+    damaged: AtomicUsize,
     /// Which files are in place, shared so that stopping the job can save it
     /// at once. `None` until the job has read it, and again once finished.
     progress: Mutex<Option<Progress>>,
@@ -149,6 +210,12 @@ impl Installer {
         if let Some(lib) = &library {
             tracing::info!(folder = %lib.root().display(), installed = installed.len(), "library folder");
         }
+        // Checks stopped in an earlier run show as paused until checked again.
+        let verify_results = installed
+            .keys()
+            .filter(|&&appid| stopped_check(library.as_ref(), appid))
+            .map(|&appid| (appid, VerifyResult::Paused))
+            .collect();
         Installer {
             library,
             installed,
@@ -156,6 +223,8 @@ impl Installer {
             queue: VecDeque::new(),
             running: None,
             bandwidth_limit: Arc::new(AtomicU64::new(load_bandwidth_limit())),
+            verifying: HashMap::new(),
+            verify_results,
         }
     }
 
@@ -211,6 +280,20 @@ impl Installer {
         if self.running.as_ref().is_some_and(|r| r.appid == appid) || self.queue.contains(&appid) {
             return;
         }
+        self.queue.push_back(appid);
+        self.states.insert(appid, InstallState::Queued);
+    }
+
+    /// Queues a check of `appid`'s files, if it is installed and idle. A
+    /// check that was stopped earlier carries on.
+    pub fn enqueue_verify(&mut self, appid: u32) {
+        let Some(&InstallState::Installed { update_available, .. }) = self.states.get(&appid) else {
+            return;
+        };
+        if self.running.as_ref().is_some_and(|r| r.appid == appid) || self.queue.contains(&appid) {
+            return;
+        }
+        self.verifying.insert(appid, update_available);
         self.queue.push_back(appid);
         self.states.insert(appid, InstallState::Queued);
     }
@@ -282,6 +365,7 @@ impl Installer {
             })
         });
         let Some(app) = app else { return };
+        self.verifying.remove(&appid);
         let result = tokio::task::spawn_blocking(move || {
             if app.installdir.is_empty() {
                 library.clear_progress(app.appid)
@@ -334,6 +418,7 @@ impl Installer {
             previous: self.installed.get(&appid).cloned(),
             counters: counters.clone(),
             bandwidth_limit: self.bandwidth_limit.clone(),
+            verify: self.verifying.contains_key(&appid),
         };
         tracing::info!(appid, "install started");
         self.states.insert(appid, InstallState::Preparing);
@@ -344,11 +429,12 @@ impl Installer {
             sampled: (Instant::now(), 0, 0),
             rate: 0.0,
             network_rate: 0.0,
+            checking: false,
         });
     }
 
     /// Waits for the running install to end. Never resolves if none runs.
-    pub async fn finished(&mut self) -> (u32, Result<InstalledApp, JobError>) {
+    pub async fn finished(&mut self) -> (u32, Result<Finished, JobError>) {
         match &mut self.running {
             Some(running) => {
                 let result = (&mut running.task).await;
@@ -358,30 +444,54 @@ impl Installer {
         }
     }
 
-    /// Records how an install ended.
-    pub fn on_finished(&mut self, appid: u32, result: Result<InstalledApp, JobError>) {
+    /// Records how an install or file check ended.
+    pub fn on_finished(&mut self, appid: u32, result: Result<Finished, JobError>) {
         self.running = None;
-        match result {
-            Ok(app) => {
+        // A check leaves the installed version as it was, and the app
+        // playable even when it fails: its progress stays on disk for the
+        // next check, which `resting_state` doesn't count as unfinished.
+        let had_update = self.verifying.remove(&appid);
+        let checked_build = had_update.zip(self.installed.get(&appid).map(|app| app.windows_build));
+        match (result, checked_build) {
+            (Ok(Finished { app, repaired }), _) => {
                 tracing::info!(appid, "install finished");
                 self.states.insert(
                     appid,
                     InstallState::Installed {
-                        update_available: false,
+                        update_available: repaired.is_some() && had_update == Some(true),
                         windows_build: app.windows_build,
                     },
                 );
                 self.installed.insert(appid, app);
+                if let Some(repaired) = repaired {
+                    self.verify_results.push((appid, VerifyResult::Done { repaired }));
+                }
             }
-            Err(err) if err.transient => {
+            (Err(err), Some((update_available, windows_build))) => {
+                tracing::warn!(appid, err = %err.message, "file check failed");
+                self.states.insert(
+                    appid,
+                    InstallState::Installed {
+                        update_available,
+                        windows_build,
+                    },
+                );
+                self.verify_results.push((appid, VerifyResult::Failed(err.message)));
+            }
+            (Err(err), None) if err.transient => {
                 tracing::warn!(appid, err = %err.message, "install interrupted");
                 self.states.insert(appid, InstallState::Paused(err.message));
             }
-            Err(err) => {
+            (Err(err), None) => {
                 tracing::warn!(appid, err = %err.message, "install failed");
                 self.states.insert(appid, InstallState::Failed(err.message));
             }
         }
+    }
+
+    /// File checks that ended since the last call, oldest first.
+    pub fn take_verify_results(&mut self) -> Vec<(u32, VerifyResult)> {
+        std::mem::take(&mut self.verify_results)
     }
 
     pub fn is_running(&self) -> bool {
@@ -402,6 +512,14 @@ impl Installer {
         let done = running.counters.done.load(Ordering::Relaxed);
         let received = running.counters.received.load(Ordering::Relaxed);
         let now = Instant::now();
+        let checking = running.counters.checking.load(Ordering::Relaxed);
+        if checking != running.checking {
+            // A new phase counts from 0 again: start the speed over.
+            running.checking = checking;
+            running.sampled = (now, 0, received);
+            running.rate = 0.0;
+            running.network_rate = 0.0;
+        }
         let seconds = now.duration_since(running.sampled.0).as_secs_f64();
         if seconds > 0.0 {
             smooth(
@@ -414,16 +532,29 @@ impl Installer {
             );
         }
         running.sampled = (now, done, received);
-        let state = InstallState::Downloading {
-            done,
-            total,
-            rate: running.rate as u64,
-            network_rate: running.network_rate as u64,
+        let rate = running.rate as u64;
+        let damaged = running.counters.damaged.load(Ordering::Relaxed);
+        let state = if checking {
+            InstallState::Verifying {
+                done,
+                total,
+                rate,
+                damaged,
+            }
+        } else {
+            InstallState::Downloading {
+                done,
+                total,
+                rate,
+                network_rate: running.network_rate as u64,
+                repairing: (damaged > 0).then_some(damaged),
+            }
         };
         self.states.insert(running.appid, state.clone()) != Some(state)
     }
 
-    /// Installed apps worth checking, excluding downloads in progress.
+    /// Installed apps worth checking for updates, excluding downloads and
+    /// file checks in progress, and installs that are paused or failed.
     pub fn appids_for_update_check(&self) -> Vec<u32> {
         let busy: HashSet<u32> = self
             .queue
@@ -433,7 +564,11 @@ impl Installer {
             .collect();
         self.installed
             .values()
-            .filter(|a| a.complete && !busy.contains(&a.appid))
+            .filter(|a| {
+                a.complete
+                    && !busy.contains(&a.appid)
+                    && matches!(self.states.get(&a.appid), Some(InstallState::Installed { .. }))
+            })
             .map(|a| a.appid)
             .collect()
     }
@@ -481,13 +616,21 @@ impl Installer {
 
     /// The state of an app that is not running or queued.
     fn settle(&mut self, appid: u32) {
-        let state = match self.installed.get(&appid) {
+        let mut state = match self.installed.get(&appid) {
             Some(app) => Some(resting_state(app, self.library.as_ref())),
             None if self.library.as_ref().is_some_and(|l| l.has_progress(appid)) => {
                 Some(InstallState::Paused("Paused".into()))
             }
             None => None,
         };
+        // A stopped check leaves the app as it was before; its progress
+        // waits on disk for the next check.
+        if let Some(had_update) = self.verifying.remove(&appid) {
+            if let Some(InstallState::Installed { update_available, .. }) = &mut state {
+                *update_available = had_update;
+            }
+            self.verify_results.push((appid, VerifyResult::Paused));
+        }
         match state {
             Some(state) => self.states.insert(appid, state),
             None => self.states.remove(&appid),
@@ -495,8 +638,16 @@ impl Installer {
     }
 }
 
+/// Whether `appid`'s progress on disk is a file check's.
+fn stopped_check(library: Option<&LibraryFolder>, appid: u32) -> bool {
+    library.is_some_and(|l| l.read_progress(appid).is_some_and(|p| p.verify))
+}
+
+/// A stopped file check doesn't count as unfinished: the files are no worse
+/// than before it, and an install discards its progress anyway.
 fn resting_state(app: &InstalledApp, library: Option<&LibraryFolder>) -> InstallState {
-    if app.complete && !library.is_some_and(|l| l.has_progress(app.appid)) {
+    let unfinished = library.is_some_and(|l| l.has_progress(app.appid)) && !stopped_check(library, app.appid);
+    if app.complete && !unfinished {
         InstallState::Installed {
             update_available: false,
             windows_build: app.windows_build,
@@ -586,6 +737,9 @@ struct Job {
     previous: Option<InstalledApp>,
     counters: Arc<Counters>,
     bandwidth_limit: Arc<AtomicU64>,
+    /// Check the installed files instead of installing, carrying on a
+    /// check stopped earlier (see [`Progress::verify`]).
+    verify: bool,
 }
 
 /// One depot's share of a job.
@@ -597,8 +751,15 @@ struct DepotWork {
 }
 
 impl Job {
-    async fn run(self) -> Result<InstalledApp, JobError> {
+    async fn run(self) -> Result<Finished, JobError> {
         let (conn, lib, appid) = (&self.conn, &self.library, self.appid);
+
+        let earlier = lib.read_progress(appid);
+        if self.verify {
+            return self.check(earlier).await;
+        }
+        // A stopped check's progress doesn't count for an install.
+        let earlier = earlier.filter(|p| !p.verify);
 
         let info = library::app_info(conn, appid)
             .await?
@@ -625,7 +786,7 @@ impl Job {
         let root = lib.install_path(&installdir)?;
 
         // Progress from an earlier run counts only for the same versions.
-        let mut progress = lib.read_progress(appid).unwrap_or_default();
+        let mut progress = earlier.unwrap_or_default();
         progress
             .depots
             .retain(|id, p| keyed.iter().any(|(d, _)| d.id == *id && d.manifest == p.manifest));
@@ -706,19 +867,17 @@ impl Job {
         for w in &mut work {
             let plan = std::mem::take(&mut w.plan);
             let id = w.id;
-            install::run(cdn.clone(), id, w.key, &root, plan, &self.counters.done, |index| {
-                let mut guard = shared.lock().unwrap();
-                let Some(progress) = guard.as_mut() else { return };
-                if let Some(state) = progress.depots.get_mut(&id) {
-                    state.done.insert(index);
-                }
-                if last_save.elapsed() >= SAVE_EVERY {
-                    last_save = Instant::now();
-                    if let Err(err) = lib.write_progress(appid, progress) {
-                        tracing::warn!(%err, "could not save install progress");
-                    }
-                }
-            })
+            install::run(
+                Some(cdn.clone()),
+                id,
+                w.key,
+                &root,
+                plan,
+                &self.counters.done,
+                |index| {
+                    mark_done(shared, lib, appid, id, index, false, &mut last_save);
+                },
+            )
             .await?;
             let mut guard = shared.lock().unwrap();
             if let Some(progress) = guard.as_mut() {
@@ -736,7 +895,16 @@ impl Job {
                     ..old.clone()
                 };
                 let plan = install::plan(Some(&old), &empty, &HashSet::new())?;
-                install::run(cdn.clone(), depot.id, [0; 32], &root, plan, &self.counters.done, |_| {}).await?;
+                install::run(
+                    Some(cdn.clone()),
+                    depot.id,
+                    [0; 32],
+                    &root,
+                    plan,
+                    &self.counters.done,
+                    |_| {},
+                )
+                .await?;
             }
         }
 
@@ -765,7 +933,226 @@ impl Job {
                 lib.remove_manifest(old.id, old.manifest)?;
             }
         }
-        Ok(app)
+        Ok(Finished { app, repaired: None })
+    }
+
+    /// Checks the installed files against the installed manifests, writes
+    /// again what doesn't match, then checks what it wrote. Goes online only
+    /// for what it has to fetch: a manifest missing from the depot cache, or
+    /// damaged chunks.
+    async fn check(self, earlier: Option<Progress>) -> Result<Finished, JobError> {
+        let (lib, appid) = (&self.library, self.appid);
+        let app = self
+            .previous
+            .clone()
+            .filter(|a| a.complete)
+            .ok_or_else(|| JobError::failed("Only an installed game's files can be checked"))?;
+        let root = lib.install_path(&app.installdir)?;
+
+        // An earlier check counts only for the same versions.
+        let mut progress = earlier.filter(|p| p.verify).unwrap_or_default();
+        progress.verify = true;
+        progress
+            .depots
+            .retain(|id, p| app.depots.iter().any(|d| d.id == *id && d.manifest == p.manifest));
+        for depot in &app.depots {
+            progress.depots.entry(depot.id).or_insert_with(|| DepotProgress {
+                manifest: depot.manifest,
+                ..Default::default()
+            });
+        }
+        lib.write_progress(appid, &progress)?;
+        let repaired_before = progress.repaired;
+
+        let mut cdn = None;
+        let mut manifests = Vec::new();
+        for depot in &app.depots {
+            let manifest = match lib.read_manifest(depot.id, depot.manifest) {
+                Some(m) => m,
+                None => {
+                    let key = self.depot_key(depot.id).await?;
+                    let code = keys::manifest_request_code(&self.conn, appid, depot.id, depot.manifest).await?;
+                    let raw = self
+                        .cdn(&mut cdn)
+                        .await?
+                        .manifest(depot.id, depot.manifest, code)
+                        .await?;
+                    let m = Manifest::parse(&raw, Some(&key))?;
+                    lib.write_manifest(&m)?;
+                    m
+                }
+            };
+            manifests.push(manifest);
+        }
+
+        let total: u64 = manifests
+            .iter()
+            .map(|m| verify::bytes_to_check(m, &progress.depots[&m.depot_id].done))
+            .sum();
+        tracing::info!(appid, depots = manifests.len(), total, "checking files");
+        self.counters.checking.store(true, Ordering::Relaxed);
+        self.counters.total.store(total.max(1), Ordering::Relaxed);
+        let skips: Vec<HashSet<usize>> = manifests
+            .iter()
+            .map(|m| progress.depots[&m.depot_id].done.clone())
+            .collect();
+        *self.counters.progress.lock().unwrap() = Some(progress);
+
+        // Aborting this task doesn't stop a blocking thread: the flag does,
+        // within one chunk.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = SetOnDrop(cancel.clone());
+        let mut damaged = Vec::new();
+        for (manifest, skip) in manifests.into_iter().zip(skips) {
+            let (root, lib, counters, cancel) = (root.clone(), lib.clone(), self.counters.clone(), cancel.clone());
+            let checked = tokio::task::spawn_blocking(move || {
+                let depot = manifest.depot_id;
+                let mut bad = BTreeMap::new();
+                let mut last_save = Instant::now();
+                verify::check(
+                    &root,
+                    &manifest,
+                    &skip,
+                    &counters.done,
+                    &cancel,
+                    |index, found| match found {
+                        FileCheck::Intact => {
+                            mark_done(&counters.progress, &lib, appid, depot, index, false, &mut last_save);
+                        }
+                        FileCheck::Damaged { bad_chunks } => {
+                            bad.insert(index, bad_chunks);
+                            counters.damaged.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                )?;
+                Ok::<_, steam_content::Error>((manifest, bad))
+            })
+            .await
+            .map_err(|_| JobError::failed("The file check stopped unexpectedly"))??;
+            damaged.push(checked);
+        }
+
+        let repaired: usize = damaged.iter().map(|(_, bad)| bad.len()).sum();
+        let shared = &self.counters.progress;
+        if repaired > 0 {
+            let mut plans = Vec::new();
+            for (manifest, bad) in &damaged {
+                if !bad.is_empty() {
+                    plans.push((manifest.depot_id, verify::repair_plan(manifest, bad)?));
+                }
+            }
+            let total: u64 = plans.iter().map(|(_, plan)| plan.total_bytes()).sum();
+            let download: u64 = plans.iter().map(|(_, plan)| plan.download_bytes()).sum();
+            tracing::info!(appid, repaired, total, download, "repairing files");
+            self.counters.done.store(0, Ordering::Relaxed);
+            self.counters.total.store(total.max(1), Ordering::Relaxed);
+            self.counters.checking.store(false, Ordering::Relaxed);
+
+            // Damage that local data can fix (a resized file, a lost execute
+            // bit, a link) needs no content server.
+            let cdn = if download > 0 {
+                Some(self.cdn(&mut cdn).await?)
+            } else {
+                None
+            };
+            let mut last_save = Instant::now();
+            for (id, plan) in plans {
+                // Only downloaded chunks are decrypted with the key.
+                let key = if plan.download_bytes() > 0 {
+                    self.depot_key(id).await?
+                } else {
+                    [0; 32]
+                };
+                install::run(cdn.clone(), id, key, &root, plan, &self.counters.done, |index| {
+                    mark_done(shared, lib, appid, id, index, true, &mut last_save);
+                })
+                .await?;
+            }
+            self.check_repair(&root, damaged, &cancel).await?;
+        }
+
+        // Taken first, so a pause racing with the finish can't write it back.
+        shared.lock().unwrap().take();
+        lib.clear_progress(appid)?;
+        let repaired = repaired_before + repaired;
+        tracing::info!(appid, repaired, "files checked");
+        Ok(Finished {
+            app,
+            repaired: Some(repaired),
+        })
+    }
+
+    /// Checks again the entries a repair wrote. The repair copies a file's
+    /// good chunks from the file itself, trusting the check before it and
+    /// an Adler-32 match; this catches a file that changed in between.
+    /// Entries still damaged are taken out of the progress, so that the next
+    /// check looks at them again.
+    async fn check_repair(
+        &self,
+        root: &Path,
+        damaged: Vec<(Manifest, BTreeMap<usize, Vec<usize>>)>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), JobError> {
+        let mut still_bad = 0;
+        for (manifest, bad) in damaged.into_iter().filter(|(_, bad)| !bad.is_empty()) {
+            let (root, cancel) = (root.to_path_buf(), cancel.clone());
+            let wrong = tokio::task::spawn_blocking(move || {
+                let skip = (0..manifest.files.len()).filter(|i| !bad.contains_key(i)).collect();
+                let mut wrong = Vec::new();
+                verify::check(&root, &manifest, &skip, &AtomicU64::new(0), &cancel, |index, found| {
+                    if found != FileCheck::Intact {
+                        wrong.push(index);
+                    }
+                })?;
+                Ok::<_, steam_content::Error>((manifest.depot_id, wrong))
+            })
+            .await
+            .map_err(|_| JobError::failed("The file check stopped unexpectedly"))??;
+            let (depot, wrong) = wrong;
+            if wrong.is_empty() {
+                continue;
+            }
+            still_bad += wrong.len();
+            let mut guard = self.counters.progress.lock().unwrap();
+            if let Some(progress) = guard.as_mut()
+                && let Some(state) = progress.depots.get_mut(&depot)
+            {
+                for index in wrong {
+                    if state.done.remove(&index) {
+                        progress.repaired = progress.repaired.saturating_sub(1);
+                    }
+                }
+                self.library.write_progress(self.appid, progress)?;
+            }
+        }
+        match still_bad {
+            0 => Ok(()),
+            1 => Err(JobError::failed("1 file still doesn't match after the repair")),
+            n => Err(JobError::failed(format!(
+                "{n} files still don't match after the repair"
+            ))),
+        }
+    }
+
+    async fn depot_key(&self, depot: u32) -> Result<steam_content::DepotKey, JobError> {
+        keys::depot_key(&self.conn, self.appid, depot)
+            .await?
+            .ok_or_else(|| JobError::failed("Steam gave no access to this app's files"))
+    }
+
+    /// The CDN client in `slot`, made on first use.
+    async fn cdn(&self, slot: &mut Option<Arc<CdnClient>>) -> Result<Arc<CdnClient>, JobError> {
+        if let Some(cdn) = slot {
+            return Ok(cdn.clone());
+        }
+        let servers = cdn::servers(&self.conn, self.cell_id, self.appid).await?;
+        let cdn = Arc::new(
+            CdnClient::new(self.http.clone(), servers)
+                .with_bandwidth_limit(self.bandwidth_limit.clone())
+                .with_received_counter(self.counters.received.clone()),
+        );
+        *slot = Some(cdn.clone());
+        Ok(cdn)
     }
 
     /// The installed manifest of `depot`, if it is a different version.
@@ -775,6 +1162,43 @@ impl Job {
             return None;
         }
         self.library.read_manifest(depot, installed.manifest)
+    }
+}
+
+/// Records file `index` of `depot` as in place, and as written by a file
+/// check's repair if `repaired`, saving the progress at most every
+/// [`SAVE_EVERY`]. Does nothing once the job has taken the progress.
+fn mark_done(
+    shared: &Mutex<Option<Progress>>,
+    lib: &LibraryFolder,
+    appid: u32,
+    depot: u32,
+    index: usize,
+    repaired: bool,
+    last_save: &mut Instant,
+) {
+    let mut guard = shared.lock().unwrap();
+    let Some(progress) = guard.as_mut() else { return };
+    if let Some(state) = progress.depots.get_mut(&depot)
+        && state.done.insert(index)
+        && repaired
+    {
+        progress.repaired += 1;
+    }
+    if last_save.elapsed() >= SAVE_EVERY {
+        *last_save = Instant::now();
+        if let Err(err) = lib.write_progress(appid, progress) {
+            tracing::warn!(%err, "could not save install progress");
+        }
+    }
+}
+
+/// Sets the flag when dropped, as when the job's task is aborted.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -851,8 +1275,137 @@ mod tests {
         ));
     }
 
+    fn idle_installer(states: HashMap<u32, InstallState>) -> Installer {
+        Installer {
+            library: None,
+            installed: HashMap::from([(1, app(&[(11, 100)]))]),
+            states,
+            queue: VecDeque::new(),
+            running: None,
+            bandwidth_limit: Arc::new(AtomicU64::new(0)),
+            verifying: HashMap::new(),
+            verify_results: Vec::new(),
+        }
+    }
+
+    fn installed(update_available: bool) -> InstallState {
+        InstallState::Installed {
+            update_available,
+            windows_build: false,
+        }
+    }
+
+    #[test]
+    fn only_an_installed_app_is_checked() {
+        for state in [InstallState::Queued, InstallState::Paused("Paused".into())] {
+            let mut installer = idle_installer(HashMap::from([(1, state.clone())]));
+            installer.enqueue_verify(1);
+            assert!(installer.queue.is_empty());
+            assert_eq!(installer.states[&1], state);
+        }
+        let mut installer = idle_installer(HashMap::from([(1, installed(false))]));
+        installer.enqueue_verify(1);
+        installer.enqueue_verify(1);
+        assert_eq!(installer.queue, [1]);
+        assert_eq!(installer.states[&1], InstallState::Queued);
+    }
+
+    #[test]
+    fn a_check_keeps_the_update_flag() {
+        let mut installer = idle_installer(HashMap::from([(1, installed(true))]));
+        installer.enqueue_verify(1);
+        assert!(installer.appids_for_update_check().is_empty());
+        let finished = Finished {
+            app: app(&[(11, 100)]),
+            repaired: Some(2),
+        };
+        installer.on_finished(1, Ok(finished));
+        assert_eq!(installer.states[&1], installed(true));
+        assert!(installer.verifying.is_empty());
+        assert_eq!(
+            installer.take_verify_results(),
+            [(1, VerifyResult::Done { repaired: 2 })]
+        );
+
+        // An install or update ends with the newest version.
+        let finished = Finished {
+            app: app(&[(11, 101)]),
+            repaired: None,
+        };
+        installer.on_finished(1, Ok(finished));
+        assert_eq!(installer.states[&1], installed(false));
+        assert!(installer.take_verify_results().is_empty());
+    }
+
+    /// The game stays playable, keeps its update flag and is checked for
+    /// updates again; checking again carries on.
+    #[test]
+    fn a_failed_check_leaves_the_app_installed() {
+        for transient in [false, true] {
+            let mut installer = idle_installer(HashMap::from([(1, installed(true))]));
+            installer.enqueue_verify(1);
+            installer.queue.pop_front(); // started
+            let err = JobError {
+                message: "lost".into(),
+                transient,
+            };
+            installer.on_finished(1, Err(err));
+            assert_eq!(installer.states[&1], installed(true));
+            assert_eq!(
+                installer.take_verify_results(),
+                [(1, VerifyResult::Failed("lost".into()))]
+            );
+            assert_eq!(installer.appids_for_update_check(), [1]);
+            installer.enqueue_verify(1);
+            assert_eq!(installer.queue, [1]);
+        }
+    }
+
+    #[test]
+    fn a_stopped_check_rests_as_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = LibraryFolder::new(dir.path());
+        let app = app(&[(11, 100)]);
+        let checking = Progress {
+            verify: true,
+            ..Progress::default()
+        };
+        library.write_progress(1, &checking).unwrap();
+        assert_eq!(resting_state(&app, Some(&library)), installed(false));
+        library.write_progress(1, &Progress::default()).unwrap();
+        assert_eq!(
+            resting_state(&app, Some(&library)),
+            InstallState::Paused("Paused".into())
+        );
+    }
+
+    #[test]
+    fn cancelling_a_queued_check_drops_it() {
+        let mut installer = idle_installer(HashMap::from([(1, installed(true))]));
+        installer.enqueue_verify(1);
+        installer.pause(1);
+        assert!(installer.verifying.is_empty());
+        assert_eq!(installer.states[&1], installed(true));
+        assert_eq!(installer.take_verify_results(), [(1, VerifyResult::Paused)]);
+
+        installer.enqueue_verify(1);
+        installer.stop_all();
+        assert!(installer.verifying.is_empty());
+        assert_eq!(installer.states[&1], installed(true));
+        assert_eq!(installer.take_verify_results(), [(1, VerifyResult::Paused)]);
+    }
+
+    #[test]
+    fn a_paused_install_is_not_checked_for_updates() {
+        let installer = idle_installer(HashMap::from([(1, InstallState::Paused("Paused".into()))]));
+        assert!(installer.appids_for_update_check().is_empty());
+        let installer = idle_installer(HashMap::from([(1, installed(false))]));
+        assert_eq!(installer.appids_for_update_check(), [1]);
+    }
+
     /// Installs app 1007 anonymously into a temporary library: pause partway,
-    /// resume, check every file against the manifest, then uninstall.
+    /// resume, check every file against the manifest, verify it, damage two
+    /// files and verify it again, then uninstall.
     /// `cargo test -p steam-core --lib installer -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "talks to the live Steam network and downloads about 70 MB"]
@@ -891,6 +1444,8 @@ mod tests {
             queue: VecDeque::new(),
             running: None,
             bandwidth_limit: Arc::new(AtomicU64::new(0)),
+            verifying: HashMap::new(),
+            verify_results: Vec::new(),
         };
         let mut cache = LibraryCache::default();
         cache.apps.insert(
@@ -949,15 +1504,59 @@ mod tests {
         assert!(app.complete);
         assert!(!app.depots.is_empty());
         let root = library.install_path(&app.installdir).unwrap();
-        for depot in &app.depots {
-            let manifest = library.read_manifest(depot.id, depot.manifest).expect("manifest kept");
-            for file in manifest.files.iter().filter(|f| !f.is_dir() && !f.is_symlink()) {
-                let path = root.join(install::safe_path(&file.name).unwrap());
-                let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                assert_eq!(Sha1::digest(&data).as_slice(), file.sha.as_slice(), "{}", file.name);
+        let check_all = || {
+            for depot in &app.depots {
+                let manifest = library.read_manifest(depot.id, depot.manifest).expect("manifest kept");
+                for file in manifest.files.iter().filter(|f| !f.is_dir() && !f.is_symlink()) {
+                    let path = root.join(install::safe_path(&file.name).unwrap());
+                    let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    assert_eq!(Sha1::digest(&data).as_slice(), file.sha.as_slice(), "{}", file.name);
+                }
+                eprintln!("depot {}: {} files verified", depot.id, manifest.files.len());
             }
-            eprintln!("depot {}: {} files verified", depot.id, manifest.files.len());
-        }
+        };
+        check_all();
+
+        // Verify files: a fresh install is intact. This also shows that a
+        // chunk's id is the SHA-1 of its data.
+        let verify = async |installer: &mut Installer| {
+            installer.enqueue_verify(1007);
+            installer.start_next(&session);
+            let (appid, result) = installer.finished().await;
+            installer.on_finished(appid, result);
+            assert!(
+                matches!(installer.states[&1007], InstallState::Installed { .. }),
+                "{:?}",
+                installer.states[&1007]
+            );
+            assert!(!library.has_progress(1007));
+            installer.take_verify_results()
+        };
+        assert_eq!(
+            verify(&mut installer).await,
+            [(1007, VerifyResult::Done { repaired: 0 })]
+        );
+
+        // Flip a byte in the biggest file and delete the smallest.
+        let mut files: Vec<_> = app
+            .depots
+            .iter()
+            .flat_map(|d| library.read_manifest(d.id, d.manifest).unwrap().files)
+            .filter(|f| !f.is_dir() && !f.is_symlink() && f.size > 0)
+            .collect();
+        files.sort_by_key(|f| f.size);
+        let (small, big) = (&files[0], &files[files.len() - 1]);
+        assert!(!std::ptr::eq(small, big), "needs two files");
+        let big_path = root.join(install::safe_path(&big.name).unwrap());
+        let mut data = std::fs::read(&big_path).unwrap();
+        data[big.size as usize / 2] ^= 0xff;
+        std::fs::write(&big_path, data).unwrap();
+        std::fs::remove_file(root.join(install::safe_path(&small.name).unwrap())).unwrap();
+        assert_eq!(
+            verify(&mut installer).await,
+            [(1007, VerifyResult::Done { repaired: 2 })]
+        );
+        check_all();
 
         // Nothing changed upstream, so no update.
         assert!(!installer.check_updates(&session).await);
